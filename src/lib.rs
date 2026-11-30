@@ -41,7 +41,9 @@ mod ofx;
 mod persistence;
 mod store;
 
-use api::{accounts, categories, imports, months, payees, plans, transactions};
+use api::{
+    accounts, categories, imports, months, payees, pending_imports, plans, transactions,
+};
 pub use calendar::today;
 use error::ApiError;
 pub use persistence::migrate;
@@ -114,13 +116,21 @@ impl AppState {
 
 /// Builds the application router.
 pub fn app(state: AppState) -> Router {
-    // The import endpoints take larger bodies than the rest (SPEC 3.13), so
-    // they get their own body limit, and are merged in after the rest get
-    // theirs. Their extractors' own limit, 2 MiB by default, is raised to
-    // match.
+    // The import endpoints and pending imports take larger bodies than the
+    // rest (SPEC 3.13, 19.1), so they get their own body limit, and are merged
+    // in after the rest get theirs. Their extractors' own limit, 2 MiB by
+    // default, is raised to match.
     let imports = Router::new()
         .route("/plans/{plan}/imports", post(imports::import))
         .route("/plans/{plan}/imports/preview", post(imports::preview))
+        .route(
+            "/plans/{plan}/pending-imports",
+            get(pending_imports::list).post(pending_imports::create),
+        )
+        .route(
+            "/plans/{plan}/pending-imports/{pending}",
+            get(pending_imports::get).delete(pending_imports::dismiss),
+        )
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_IMPORT_BODY))
         .layer(middleware::from_fn_with_state(MAX_IMPORT_BODY, read_body));

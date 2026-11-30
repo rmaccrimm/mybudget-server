@@ -8,5 +8,6 @@ pub mod categories;
 pub mod imports;
 pub mod months;
 pub mod payees;
+pub mod pending_imports;
 pub mod plans;
 pub mod transactions;

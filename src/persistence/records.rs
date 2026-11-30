@@ -1,5 +1,5 @@
-//! Plans as rows of a plan file's tables (schema version 3, in
-//! `migrations/01-plans` to `migrations/03-targets`).
+//! Plans as rows of a plan file's tables (schema version 4, in
+//! `migrations/01-plans` to `migrations/04-pending-imports`).
 //!
 //! Each kind of object is a [`Record`]: a row of its own table with an `id`,
 //! a `position` giving its list order, and a column for each field. Saving a
@@ -17,7 +17,8 @@ use crate::calendar::{self, Month};
 use crate::import::{ImportOptions, StatementKey};
 use crate::model::{
     Account, AccountType, Assignment, BankData, Category, Cleared, FlagColor, Goal, Group, Import,
-    Payee, Plan, PlanInfo, READY_TO_ASSIGN, Subtransaction, Table, Target, TargetType, Transaction,
+    PendingImport, Payee, Plan, PlanInfo, READY_TO_ASSIGN, Subtransaction, Table, Target,
+    TargetType, Transaction,
 };
 use crate::ofx::StatementType;
 
@@ -250,6 +251,37 @@ impl Record for Assignment {
     }
 }
 
+impl Record for PendingImport {
+    const TABLE: &str = "pending_imports";
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn columns(&self) -> Vec<(&'static str, &dyn ToSql)> {
+        vec![
+            ("file_name", &self.file_name),
+            ("account_id", &self.account_id),
+            ("received", &self.received),
+            ("sha256", &self.sha256),
+            ("transaction_count", &self.transaction_count),
+            ("file", &self.file),
+        ]
+    }
+
+    fn from_row(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            file_name: row.get("file_name")?,
+            account_id: row.get("account_id")?,
+            received: row.get("received")?,
+            sha256: row.get("sha256")?,
+            transaction_count: row.get("transaction_count")?,
+            file: row.get("file")?,
+        })
+    }
+}
+
 impl Record for Transaction {
     const TABLE: &str = "transactions";
 
@@ -446,6 +478,20 @@ fn write_import_ids(conn: &Connection, old: &ImportIds, new: &ImportIds) -> rusq
     Ok(())
 }
 
+/// Records the fingerprints `new` has and `old` hasn't (SPEC 19.4). A plan
+/// never forgets one, so none is deleted.
+fn write_fingerprints(
+    conn: &Connection,
+    old: &BTreeSet<String>,
+    new: &BTreeSet<String>,
+) -> rusqlite::Result<()> {
+    for sha256 in new.difference(old) {
+        conn.prepare_cached("INSERT INTO fingerprints (sha256) VALUES (?1)")?
+            .execute([sha256])?;
+    }
+    Ok(())
+}
+
 /// What imports remember, by statement (SPEC 17.13).
 type RememberedOptions = HashMap<StatementKey, ImportOptions>;
 
@@ -532,6 +578,16 @@ pub fn write_plan(conn: &Connection, old: Option<&Plan>, new: &Plan) -> rusqlite
         conn,
         old.map_or(&RememberedOptions::new(), |p| &p.import_options),
         &new.import_options,
+    )?;
+    write_table(
+        conn,
+        old.map_or(&Table::new(), |p| &p.pending_imports),
+        &new.pending_imports,
+    )?;
+    write_fingerprints(
+        conn,
+        old.map_or(&BTreeSet::new(), |p| &p.fingerprints),
+        &new.fingerprints,
     )
 }
 
@@ -587,6 +643,12 @@ pub fn read_plan(conn: &Connection) -> Result<Plan, Failure> {
         })?
         .collect::<rusqlite::Result<_>>()?;
 
+    let mut fingerprints = BTreeSet::new();
+    let mut known = conn.prepare("SELECT sha256 FROM fingerprints")?;
+    for sha256 in known.query_map([], |r| r.get::<_, String>(0))? {
+        fingerprints.insert(sha256?);
+    }
+
     let plan = Plan {
         info,
         created_at,
@@ -598,6 +660,8 @@ pub fn read_plan(conn: &Connection) -> Result<Plan, Failure> {
         assignments: read_table(conn)?,
         import_ids,
         import_options,
+        pending_imports: read_table(conn)?,
+        fingerprints,
     };
     check_links(&plan)?;
     Ok(plan)
@@ -686,7 +750,8 @@ fn check_links(plan: &Plan) -> Result<(), String> {
     check_targets(plan)?;
     check_transactions(plan)?;
     check_assignments(plan)?;
-    check_imports(plan)
+    check_imports(plan)?;
+    check_pending_imports(plan)
 }
 
 /// `Ok` if `ok`, and otherwise the error naming `problem`.
@@ -850,6 +915,25 @@ fn check_transactions(plan: &Plan) -> Result<(), String> {
                 None => t.transfer_account_id.is_none(),
             },
             "a transfer's other half is missing",
+        )?;
+    }
+    Ok(())
+}
+
+/// Each pending import names one of the plan's accounts, or none (SPEC 19.1,
+/// 19.5), and holds a file that was OFX when it was added (SPEC 19.1).
+fn check_pending_imports(plan: &Plan) -> Result<(), String> {
+    for pending in plan.pending_imports.values() {
+        ensure(
+            pending
+                .account_id
+                .as_ref()
+                .is_none_or(|id| plan.accounts.contains_key(id)),
+            "a pending import's account is missing",
+        )?;
+        ensure(
+            crate::ofx::read(&pending.file).is_ok(),
+            "a pending import's file isn't OFX",
         )?;
     }
     Ok(())

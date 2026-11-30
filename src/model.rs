@@ -397,6 +397,24 @@ impl Transaction {
     }
 }
 
+/// A file handed over to be imported later (SPEC 19.1). Its file is kept for
+/// previews and imports, but isn't shown.
+#[derive(Clone, PartialEq, Debug, Serialize)]
+pub struct PendingImport {
+    pub id: String,
+    pub file_name: String,
+    /// The account the file was meant for, if any (SPEC 19.5).
+    pub account_id: Option<String>,
+    /// The date it was added (SPEC 18.1).
+    pub received: String,
+    /// The file's fingerprint (SPEC 19.4).
+    pub sha256: String,
+    /// The `STMTTRN`s in all its statements (SPEC 17.4).
+    pub transaction_count: i64,
+    #[serde(skip)]
+    pub file: Vec<u8>,
+}
+
 // ---------------------------------------------------------------------------
 // Plans
 
@@ -434,6 +452,10 @@ pub struct Plan {
     pub import_ids: HashMap<String, BTreeSet<String>>,
     /// What the last import of each statement used (SPEC 17.13).
     pub import_options: HashMap<StatementKey, ImportOptions>,
+    /// The files handed over to be imported later, oldest first (SPEC 19.1).
+    pub pending_imports: Table<PendingImport>,
+    /// The fingerprint of every file the plan has had (SPEC 19.4).
+    pub fingerprints: BTreeSet<String>,
 }
 
 impl Plan {
@@ -460,6 +482,8 @@ impl Plan {
             assignments: Table::new(),
             import_ids: HashMap::new(),
             import_options: HashMap::new(),
+            pending_imports: Table::new(),
+            fingerprints: BTreeSet::new(),
         }
     }
 
@@ -660,10 +684,27 @@ impl Plan {
         self.import_ids.remove(account_id);
         self.import_options
             .retain(|_, options| options.account_id != account_id);
+        // Pending imports that named the account keep their files, without one
+        // (SPEC 19.5).
+        for pending in self.pending_imports.values_mut() {
+            if pending.account_id.as_deref() == Some(account_id) {
+                pending.account_id = None;
+            }
+        }
         if let Some(category_id) = account.payment_category_id {
             self.assignments.retain(|_, a| a.category_id != category_id);
             self.categories.shift_remove(&category_id);
         }
+    }
+
+    // --- pending imports --------------------------------------------------
+
+    /// Adds a pending import (SPEC 19.1). The fingerprint of its file is one
+    /// the plan has now had (SPEC 19.4). The caller checks the plan hasn't
+    /// had it.
+    pub fn add_pending_import(&mut self, pending: PendingImport) {
+        self.fingerprints.insert(pending.sha256.clone());
+        self.pending_imports.insert(pending.id.clone(), pending);
     }
 
     // --- payees -----------------------------------------------------------

@@ -3,8 +3,10 @@
 //! transactions the rest create.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::calendar::days_apart;
 use crate::fields::{MAX_NOTE, MAX_PAYEE_NAME};
@@ -48,12 +50,22 @@ pub struct StatementRequest {
     pub not_duplicates: HashSet<String>,
 }
 
-/// What importing a statement did (SPEC 17.7), by transaction id.
+/// What importing a statement did (SPEC 17.7): what happened to each of its
+/// bank transactions.
 pub struct StatementResult {
     pub account_id: String,
-    pub imported: Vec<String>,
-    pub matched: Vec<String>,
-    pub duplicates: Vec<Duplicate>,
+    /// In the file's order.
+    pub outcomes: Vec<Outcome>,
+}
+
+/// What importing one bank transaction did (SPEC 17.7), by transaction id.
+pub enum Outcome {
+    /// It created this transaction (SPEC 17.11).
+    Imported(String),
+    /// It was matched to this transaction (SPEC 17.10).
+    Matched(String),
+    /// It was skipped as a duplicate (SPEC 17.9).
+    Duplicate(Duplicate),
 }
 
 /// A bank transaction skipped as a duplicate, and the transaction it
@@ -81,6 +93,16 @@ pub fn import_ids(statement: &Statement) -> Vec<String> {
             format!("{}:{}:{count}", t.amount, t.date)
         })
         .collect()
+}
+
+/// A file's fingerprint (SPEC 19.4): the SHA-256 hash of its bytes, as 64
+/// lowercase hex digits.
+pub fn fingerprint(file: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(file).iter() {
+        write!(hex, "{byte:02x}").expect("writing to a String doesn't fail");
+    }
+    hex
 }
 
 /// The first `max` characters of `text`.
@@ -120,8 +142,10 @@ struct Progress {
     seen: HashMap<String, HashSet<String>>,
 }
 
-/// What happens to a bank transaction (SPEC 17.7).
-enum Outcome {
+/// What happens to a bank transaction (SPEC 17.7). A duplicate's transaction
+/// is known only once the whole import is done, so [`Plan::result`] finds it
+/// then.
+enum Action {
     /// Its import id is one the account has had (SPEC 17.9's first check).
     HadId,
     /// It's paired with a transaction imported before (the second check).
@@ -181,6 +205,39 @@ impl Plan {
             .collect()
     }
 
+    /// What [`Plan::import`] would do, found by importing into a copy of the
+    /// plan that's then dropped (SPEC 17.16). A transaction the import creates
+    /// has no id until it's made, so a duplicate of one has no
+    /// `transaction_id`.
+    pub fn dry_run(
+        &self,
+        statements: &[Statement],
+        requests: Vec<Option<StatementRequest>>,
+    ) -> Vec<Option<StatementResult>> {
+        let mut copy = self.clone();
+        let mut results = copy.import(statements, requests);
+        let created: HashSet<String> = results
+            .iter()
+            .flatten()
+            .flat_map(|r| &r.outcomes)
+            .filter_map(|outcome| match outcome {
+                Outcome::Imported(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        for outcome in results.iter_mut().flatten().flat_map(|r| &mut r.outcomes) {
+            if let Outcome::Duplicate(duplicate) = outcome
+                && duplicate
+                    .transaction_id
+                    .as_ref()
+                    .is_some_and(|id| created.contains(id))
+            {
+                duplicate.transaction_id = None;
+            }
+        }
+        results
+    }
+
     /// Imports one statement (SPEC 17.7 to 17.13), returning its account and
     /// each bank transaction with what happened to it, in file order.
     fn import_statement(
@@ -188,7 +245,7 @@ impl Plan {
         statement: &Statement,
         request: StatementRequest,
         progress: &mut Progress,
-    ) -> (String, Vec<(BankData, Outcome)>) {
+    ) -> (String, Vec<(BankData, Action)>) {
         let StatementRequest {
             options,
             not_duplicates,
@@ -223,14 +280,14 @@ impl Plan {
 
         let mut outcomes = Vec::with_capacity(bank.len());
         for (data, had_id) in bank.into_iter().zip(had_id) {
-            let outcome = if had_id {
-                Outcome::HadId
+            let action = if had_id {
+                Action::HadId
             } else if let Some(paired) = (!not_duplicates.contains(&data.id))
                 .then(|| self.earlier_duplicate(&account_id, &data, &progress.unpaired))
                 .flatten()
             {
                 progress.unpaired.remove(&paired);
-                Outcome::Paired(paired)
+                Action::Paired(paired)
             } else {
                 self.import_ids
                     .entry(account_id.clone())
@@ -239,12 +296,12 @@ impl Plan {
                 match self.match_for(&account_id, &data) {
                     Some(id) => {
                         self.mark_matched(&id, data.clone());
-                        Outcome::Matched(id)
+                        Action::Matched(id)
                     }
-                    None => Outcome::Imported(self.add_imported(&account_id, data.clone())),
+                    None => Action::Imported(self.add_imported(&account_id, data.clone())),
                 }
             };
-            outcomes.push((data, outcome));
+            outcomes.push((data, action));
         }
         self.import_options
             .insert(StatementKey::of(statement), options);
@@ -357,33 +414,31 @@ impl Plan {
     }
 
     /// What importing a statement did, once the whole import is done.
-    fn result(&self, account_id: String, outcomes: Vec<(BankData, Outcome)>) -> StatementResult {
-        let mut result = StatementResult {
-            account_id,
-            imported: Vec::new(),
-            matched: Vec::new(),
-            duplicates: Vec::new(),
-        };
-        for (data, outcome) in outcomes {
-            match outcome {
-                Outcome::Imported(id) => result.imported.push(id),
-                Outcome::Matched(id) => result.matched.push(id),
-                Outcome::Paired(id) => result.duplicates.push(Duplicate {
+    fn result(&self, account_id: String, actions: Vec<(BankData, Action)>) -> StatementResult {
+        let outcomes = actions
+            .into_iter()
+            .map(|(data, action)| match action {
+                Action::Imported(id) => Outcome::Imported(id),
+                Action::Matched(id) => Outcome::Matched(id),
+                Action::Paired(id) => Outcome::Duplicate(Duplicate {
                     data,
                     transaction_id: Some(id),
                 }),
-                Outcome::HadId => {
+                Action::HadId => {
                     let transaction_id = self
-                        .imported_as(&result.account_id, &data.id)
+                        .imported_as(&account_id, &data.id)
                         .map(|t| t.id.clone());
-                    result.duplicates.push(Duplicate {
+                    Outcome::Duplicate(Duplicate {
                         data,
                         transaction_id,
-                    });
+                    })
                 }
-            }
+            })
+            .collect();
+        StatementResult {
+            account_id,
+            outcomes,
         }
-        result
     }
 
     /// Undoes a match (SPEC 17.14): the transaction loses its `import`, and
