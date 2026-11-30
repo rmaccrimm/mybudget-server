@@ -17,7 +17,7 @@ use crate::calendar::{self, Month};
 use crate::import::{ImportOptions, StatementKey};
 use crate::model::{
     Account, AccountType, Assignment, BankData, Category, Cleared, FlagColor, Goal, Group, Import,
-    PendingImport, Payee, Plan, PlanInfo, READY_TO_ASSIGN, Subtransaction, Table, Target,
+    Payee, PendingImport, Plan, PlanInfo, READY_TO_ASSIGN, Subtransaction, Table, Target,
     TargetType, Transaction,
 };
 use crate::ofx::StatementType;

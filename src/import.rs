@@ -99,7 +99,7 @@ pub fn import_ids(statement: &Statement) -> Vec<String> {
 /// lowercase hex digits.
 pub fn fingerprint(file: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(file).iter() {
+    for byte in &Sha256::digest(file) {
         write!(hex, "{byte:02x}").expect("writing to a String doesn't fail");
     }
     hex

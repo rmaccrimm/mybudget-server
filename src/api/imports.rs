@@ -37,8 +37,8 @@ pub fn file(field: &str, v: &JsonValue) -> Result<OfxFile, ApiError> {
     let bytes = STANDARD
         .decode(fields::string(field, v)?)
         .map_err(|e| ApiError::bad_request(format!("{field} isn't base64: {e}")))?;
-    let statements = ofx::read(&bytes)
-        .map_err(|e| ApiError::bad_request(format!("{field} isn't OFX: {e}")))?;
+    let statements =
+        ofx::read(&bytes).map_err(|e| ApiError::bad_request(format!("{field} isn't OFX: {e}")))?;
     Ok(OfxFile {
         sha256: fingerprint(&bytes),
         bytes,

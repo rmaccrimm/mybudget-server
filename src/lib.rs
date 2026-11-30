@@ -41,9 +41,7 @@ mod ofx;
 mod persistence;
 mod store;
 
-use api::{
-    accounts, categories, imports, months, payees, pending_imports, plans, transactions,
-};
+use api::{accounts, categories, imports, months, payees, pending_imports, plans, transactions};
 pub use calendar::today;
 use error::ApiError;
 pub use persistence::migrate;

@@ -67,8 +67,14 @@ pub async fn create(
     };
     let id = pending.id.clone();
     store.change_plan(&plan_id, |plan| plan.add_pending_import(pending))?;
-    // Answered with what the plan now holds (SPEC 19.1).
-    let added = store.plan(&plan_id)?.pending_imports.by_id(&id)?;
+    // Answered with what the plan now holds (SPEC 19.1). The change is saved,
+    // so from here on nothing can fail (SPEC 3.11).
+    let added = store
+        .plan(&plan_id)
+        .expect("the plan was just changed")
+        .pending_imports
+        .get(&id)
+        .expect("the pending import was just added");
     Ok((StatusCode::CREATED, Json(added)).into_response())
 }
 
@@ -80,7 +86,9 @@ pub async fn dismiss(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
     store.plan(&plan_id)?.pending_imports.by_id(&pending_id)?;
-    store.change_plan(&plan_id, |plan| plan.pending_imports.shift_remove(&pending_id))?;
+    store.change_plan(&plan_id, |plan| {
+        plan.pending_imports.shift_remove(&pending_id)
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 

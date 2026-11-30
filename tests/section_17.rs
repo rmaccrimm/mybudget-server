@@ -3,32 +3,8 @@
 
 mod common;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use common::*;
 use serde_json::{Value, json};
-
-/// SPEC 17.6's file, in Windows-1252.
-const FILE: &str = "OFXHEADER:100\r\nDATA:OFXSGML\r\nVERSION:102\r\nENCODING:USASCII\r\nCHARSET:1252\r\n\r\n\
-<OFX>\n\
-<SIGNONMSGSRSV1><SONRS><STATUS><CODE>0<SEVERITY>INFO</STATUS></SONRS></SIGNONMSGSRSV1>\n\
-<BANKMSGSRSV1><STMTTRNRS><TRNUID>1<STMTRS>\n\
-<CURDEF>USD\n\
-<BANKACCTFROM><BANKID>021000021<ACCTID>000123456789<ACCTTYPE>CHECKING</BANKACCTFROM>\n\
-<BANKTRANLIST><DTSTART>20261001<DTEND>20261031\n\
-<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261005120000.000[-5:EST]<TRNAMT>-120.00\n\
-<FITID>202610050001<NAME>CORNER SHOP #42<MEMO>POS PURCHASE</STMTTRN>\n\
-<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261015<TRNAMT>1800.00<FITID>202610150001\n\
-<NAME>ACME PAYROLL</STMTTRN>\n\
-<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261020<TRNAMT>-64.99<FITID>202610200001\n\
-<NAME>CITY POWER & LIGHT</STMTTRN>\n\
-</BANKTRANLIST>\n\
-<LEDGERBAL><BALAMT>4115.01<DTASOF>20261031</LEDGERBAL>\n\
-</STMTRS></STMTTRNRS></BANKMSGSRSV1>\n\
-</OFX>\n";
-
-fn encode(file: &[u8]) -> String {
-    STANDARD.encode(file)
-}
 
 struct Fx {
     s: Server,
@@ -89,11 +65,11 @@ fn preview_shows_the_file() {
            "account_id": null, "swap_payee_memo": false, "invert_amounts": false,
            "transactions": [
             {"import_id": "202610050001", "type": "DEBIT", "date": "2026-10-05", "amount": -120_000,
-             "name": "CORNER SHOP #42", "memo": "POS PURCHASE"},
+             "name": "CORNER SHOP #42", "memo": "POS PURCHASE", "outcome": null},
             {"import_id": "202610150001", "type": "CREDIT", "date": "2026-10-15", "amount": 1_800_000,
-             "name": "ACME PAYROLL", "memo": null},
+             "name": "ACME PAYROLL", "memo": null, "outcome": null},
             {"import_id": "202610200001", "type": "DEBIT", "date": "2026-10-20", "amount": -64990,
-             "name": "CITY POWER & LIGHT", "memo": null}]}]})
+             "name": "CITY POWER & LIGHT", "memo": null, "outcome": null}]}]})
     );
 }
 
