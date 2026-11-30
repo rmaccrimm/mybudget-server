@@ -381,12 +381,19 @@ impl PlanFiles {
 /// `mybudget-server migrate <file> <version>`: changes a plan file to that
 /// schema version, older or newer (SPEC 15.9).
 pub fn migrate(file: &Path, version: &str) -> Result<(), String> {
-    let target = version
-        .parse()
-        .ok()
-        .filter(|v| (1..=LATEST).contains(v))
+    let target = parse_version(version)
         .ok_or_else(|| format!("the version must be an integer from 1 to {LATEST}"))?;
     migrate_file(file, target).map_err(|e| format!("can't migrate {}: {e}", file.display()))
+}
+
+/// A `<version>` argument (SPEC 15.9), if it names one of the versions the
+/// server has. It's written in plain decimal digits: no sign, white space or
+/// leading zero.
+fn parse_version(text: &str) -> Option<usize> {
+    if !text.bytes().all(|b| b.is_ascii_digit()) || text.starts_with('0') {
+        return None;
+    }
+    text.parse().ok().filter(|v| (1..=LATEST).contains(v))
 }
 
 /// Changes a file the server can read to `target`, in one transaction; any

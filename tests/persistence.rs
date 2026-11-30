@@ -585,7 +585,9 @@ fn migrate_changes_only_plan_files_to_known_versions() {
     assert!(out.stdout.is_empty());
     assert_eq!(fs::read(&file).unwrap(), bytes);
     let newer = (LATEST + 1).to_string();
-    for bad in ["0", &newer, "-1", "1.0", "one", ""] {
+    // Not plain decimal digits (SPEC 15.9), so not a version, even when it
+    // would name one.
+    for bad in ["0", &newer, "-1", "1.0", "one", "", "+1", "01", " 1"] {
         let out = migrate(&file, bad);
         assert!(!out.status.success(), "{bad}");
         assert!(!out.stderr.is_empty());

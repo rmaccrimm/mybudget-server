@@ -248,6 +248,40 @@ fn a_preview_given_statements_says_what_the_import_would_do() {
 }
 
 #[test]
+fn a_match_uses_the_amount_the_options_give() {
+    let f = Fx::new();
+    let shop = expect(
+        f.write(
+            "transactions",
+            &json!({"account_id": f.checking, "date": "2026-10-04", "amount": -120_000,
+                    "payee_name": "Corner Shop"}),
+        ),
+        201,
+    );
+    // The bank writes the purchase as +120.00, so only the flipped amount
+    // matches the plan's -120.00 (SPEC 17.8, 17.10).
+    let file = encode(FILE.replace("-120.00", "120.00").as_bytes());
+    let body = |invert: bool| json!({"file": file, "statements": [{"account_id": f.checking, "invert_amounts": invert}]});
+    let flipped = expect(f.write("imports/preview", &body(true)), 200);
+    assert_eq!(
+        outcomes(&flipped)[0],
+        json!({"status": "matched", "transaction_id": shop["id"]})
+    );
+    let plain = expect(f.write("imports/preview", &body(false)), 200);
+    assert_eq!(
+        outcomes(&plain)[0],
+        json!({"status": "new", "transaction_id": null})
+    );
+
+    // The import does what the preview said, with the flipped amount.
+    let imported = expect(f.write("imports", &body(true)), 200);
+    let matched = &imported["statements"][0]["matched"][0];
+    assert_eq!(matched["id"], shop["id"]);
+    assert_eq!(matched["amount"], -120_000);
+    assert_eq!(matched["import"]["amount"], -120_000);
+}
+
+#[test]
 fn a_duplicate_of_a_transaction_the_import_creates_has_no_transaction_id() {
     let f = Fx::new();
     // The power bill's FITID is now the payroll's, so the import's second check
@@ -296,6 +330,43 @@ fn outcomes_are_null_without_statements_or_for_skipped_ones() {
             &json!({"file": file, "statements": [{"account_id": "no-such-account"}]}),
         ),
         400,
+    );
+}
+
+#[test]
+fn fingerprints_outlive_the_account_and_transactions_they_came_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start_on(dir.path());
+    let p = new_plan(&s);
+    let body = json!({"name": "Checking", "type": "checking",
+                      "starting_balance": 2_500_000, "starting_date": "2026-10-01"});
+    let checking = id(&expect(
+        post(&s, &format!("/plans/{p}/accounts"), &body.to_string()),
+        201,
+    ));
+    let import = json!({"file": encode(FILE.as_bytes()), "statements": [{"account_id": checking}]});
+    expect(
+        post(&s, &format!("/plans/{p}/imports"), &import.to_string()),
+        200,
+    );
+    // An account can be deleted once none of its transactions remain (SPEC 5.9).
+    for t in expect(get(&s, &format!("/plans/{p}/transactions")), 200)
+        .as_array()
+        .unwrap()
+    {
+        let path = format!("/plans/{p}/transactions/{}", id(t));
+        assert_eq!(delete(&s, &path).status, 204);
+    }
+    let path = format!("/plans/{p}/accounts/{checking}");
+    assert_eq!(delete(&s, &path).status, 204);
+    drop(s);
+
+    // Still refused after a restart (SPEC 19.4, 15.5).
+    let s = start_on(dir.path());
+    let add = json!({"file": encode(FILE.as_bytes()), "file_name": "October.ofx"});
+    err(
+        &post(&s, &format!("/plans/{p}/pending-imports"), &add.to_string()),
+        409,
     );
 }
 
