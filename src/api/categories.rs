@@ -80,11 +80,21 @@ pub async fn update_group(
     let body = Body::parse(&body)?;
     let name = body.optional("name", fields::name)?;
     let hidden = body.optional("hidden", fields::boolean)?;
-    if group.internal && (name.is_some() || hidden.is_some()) {
+    let position = body.optional("position", |_, v| Ok(v))?;
+    if group.internal && (name.is_some() || hidden.is_some() || position.is_some()) {
         return Err(ApiError::bad_request(
             "the Credit Card Payments group can't be changed",
         ));
     }
+    // The place counts among the plan's other own groups (SPEC 7.10).
+    let others = plan
+        .groups
+        .values()
+        .filter(|g| !g.internal && g.id != group_id)
+        .count();
+    let place = position
+        .map(|v| fields::place("position", v, others))
+        .transpose()?;
     if let Some(name) = name {
         group.name = name;
     }
@@ -92,7 +102,11 @@ pub async fn update_group(
         group.hidden = hidden;
     }
     let view = store.change_plan(&plan_id, |plan| {
-        plan.groups.insert(group_id, group.clone());
+        if let Some(place) = place {
+            plan.place_group(group.clone(), Some(place));
+        } else {
+            plan.groups.insert(group_id, group.clone());
+        }
         plan.group_view(&group)
     })?;
     Ok(Json(view))
@@ -197,6 +211,8 @@ pub async fn update(
     let note = body.nullable("note", fields::note)?;
     let hidden = body.optional("hidden", fields::boolean)?;
     let group_id = body.optional("group_id", fields::string)?;
+    // Checked once the group it lands in is known (SPEC 7.9).
+    let position = body.optional("position", |_, v| Ok(v))?;
     let this_month = Month::of_date(state.today());
     let target = body.nullable("target", |field, v| target(field, v, this_month))?;
     // A payment category's name and group follow its account, and it never
@@ -216,6 +232,15 @@ pub async fn update(
         }
         _ => false,
     };
+    // The place counts among the other categories of the group it lands in
+    // (SPEC 7.9).
+    let others = plan
+        .group_categories(&category.group_id)
+        .filter(|c| c.id != category_id)
+        .count();
+    let place = position
+        .map(|v| fields::place("position", v, others))
+        .transpose()?;
     if let Some(name) = name {
         category.name = name;
     }
@@ -231,14 +256,15 @@ pub async fn update(
     }
 
     let view = category.view();
+    let moves = moved || place.is_some();
     store.change_plan(&plan_id, |plan| {
-        // A moved category goes to the end of its new group (SPEC 7.6): the
-        // end of the plan's categories, since a group lists them in their
-        // order.
-        if moved {
-            plan.categories.shift_remove(&category_id);
+        // A moved category goes to the end of its new group unless a place
+        // is given (SPEC 7.6, 7.9).
+        if moves {
+            plan.place_category(category, place);
+        } else {
+            plan.categories.insert(category_id, category);
         }
-        plan.categories.insert(category_id, category)
     })?;
     Ok(Json(view))
 }

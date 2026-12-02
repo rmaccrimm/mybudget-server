@@ -222,6 +222,17 @@ pub fn amount(field: &str, v: &Json) -> Result<i64, ApiError> {
     }
 }
 
+/// A place among `others` other objects (SPEC 7.9, 7.10): a JSON integer
+/// from 0 to `others`, hidden ones included. `-0` is 0.
+pub fn place(field: &str, v: &Json, others: usize) -> Result<usize, ApiError> {
+    integer(v)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|p| *p <= others)
+        .ok_or_else(|| {
+            ApiError::bad_request(format!("{field} must be an integer from 0 to {others}"))
+        })
+}
+
 /// A day of the month: a JSON integer from 1 to 31 (SPEC 18.3).
 pub fn day_of_month(field: &str, v: &Json) -> Result<u8, ApiError> {
     integer(v)

@@ -35,6 +35,24 @@ pub fn new_id() -> String {
 /// Objects by id, oldest first.
 pub type Table<T> = IndexMap<String, T>;
 
+/// The index in `table` where an object goes to be at `place` among the
+/// objects `is_peer` accepts (SPEC 7.9, 7.10): before the peer at `place`,
+/// or after the last peer when there is none at `place` (`place` is `None`,
+/// or past the peers), or at the end when there are no peers. The object
+/// itself must already be out of `table`.
+fn place_index<T>(table: &Table<T>, place: Option<usize>, is_peer: impl Fn(&T) -> bool) -> usize {
+    let peers: Vec<usize> = table
+        .values()
+        .enumerate()
+        .filter(|(_, t)| is_peer(t))
+        .map(|(index, _)| index)
+        .collect();
+    match place.and_then(|p| peers.get(p)) {
+        Some(&index) => index,
+        None => peers.last().map_or(table.len(), |&last| last + 1),
+    }
+}
+
 /// Looking up an object named in the path, which is 404 if it doesn't exist
 /// (SPEC 3.4).
 pub trait ById<T> {
@@ -440,10 +458,11 @@ pub struct Plan {
     /// Transfer payees included.
     pub payees: Table<Payee>,
     /// The internal Credit Card Payments group first, then the plan's own
-    /// groups.
+    /// groups in their order (SPEC 7.1, 7.10).
     pub groups: Table<Group>,
-    /// In the order they joined their group, so listing a group's
-    /// categories in this order lists them in its order (SPEC 7.6).
+    /// Every group's categories, each group's in its order (SPEC 7.1, 7.9).
+    /// A group's categories keep their relative order here, so listing the
+    /// categories of each group in turn lists them in its order.
     pub categories: Table<Category>,
     pub transactions: Table<Transaction>,
     /// Every category's assignments, in the order they were made (SPEC 18.2).
@@ -742,11 +761,31 @@ impl Plan {
 
     // --- categories -------------------------------------------------------
 
-    /// A group's categories, in the order they joined it.
+    /// A group's categories, in the group's order (SPEC 7.1).
     pub fn group_categories<'a>(&'a self, group_id: &'a str) -> impl Iterator<Item = &'a Category> {
         self.categories
             .values()
             .filter(move |c| c.group_id == group_id)
+    }
+
+    /// Puts a category in its group, at `place` among the group's other
+    /// categories, or at the group's end when `place` is `None` (SPEC 7.6,
+    /// 7.9). The caller has checked the place. The category's group is the
+    /// one it has now, so a move to another group sets `group_id` first.
+    pub fn place_category(&mut self, category: Category, place: Option<usize>) {
+        self.categories.shift_remove(&category.id);
+        let index = place_index(&self.categories, place, |c| c.group_id == category.group_id);
+        self.categories
+            .shift_insert(index, category.id.clone(), category);
+    }
+
+    /// Puts an own group at `place` among the plan's other own groups (SPEC
+    /// 7.10). The caller has checked the place, and that the group isn't
+    /// the internal one.
+    pub fn place_group(&mut self, group: Group, place: Option<usize>) {
+        self.groups.shift_remove(&group.id);
+        let index = place_index(&self.groups, place, |g| !g.internal);
+        self.groups.shift_insert(index, group.id.clone(), group);
     }
 
     pub fn group_view(&self, group: &Group) -> GroupView {
