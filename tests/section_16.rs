@@ -319,12 +319,15 @@ fn card_half_left_without_a_transfer_is_an_uncategorized_refund() {
         .as_str()
         .unwrap()
         .to_owned();
-    let paid = entry(Some(&pay), 0, -20000, -20000, 20000, 0);
-    assert_eq!(f.month("2026-10")["categories"][0], paid);
+    // Visa owed nothing, so the payment is all money in credit and pays
+    // nothing (SPEC 20.3).
+    let nothing = entry(Some(&pay), 0, 0, 0, 0, 0);
+    assert_eq!(f.month("2026-10")["categories"][0], nothing);
     let plain = expect(f.edit(&visa_half, json!({"payee_id": null})), 200);
     assert_eq!(plain["category_id"], Value::Null);
-    // The refund comes off the payment category as the payment did (12.4).
+    // Visa is at 200 either way, and the half is all cash, so it waits in
+    // Uncategorized as cash (SPEC 20.2, 16.2).
     let oct = f.month("2026-10");
     assert_eq!(oct["uncategorized"], entry(None, 0, 20000, 20000, 0, 0));
-    assert_eq!(oct["categories"][0], paid);
+    assert_eq!(oct["categories"][0], nothing);
 }

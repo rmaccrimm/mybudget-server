@@ -1,4 +1,5 @@
-//! Months and Ready to Assign (SPEC 11), with credit cards (SPEC 12).
+//! Months and Ready to Assign (SPEC 11), with credit cards (SPEC 12) and
+//! cards in credit, whose lines are cut first (SPEC 20).
 //!
 //! Uncategorized transactions are the lines of one more user category,
 //! Uncategorized, whose `assigned` is always 0 (SPEC 16.2). Figures are kept
@@ -12,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Serialize;
 
 use crate::calendar::Month;
+use crate::cut::{CutLines, Parts, cut_lines};
 use crate::model::{Assigned, Plan, READY_TO_ASSIGN, Target, Transaction};
 
 /// Whose figures these are: a category's id, or [`UNCATEGORIZED`].
@@ -86,10 +88,17 @@ impl Cell {
 #[derive(Default)]
 struct Raw {
     assigned: i64,
-    /// The sum of its lines in cash accounts.
+    /// The sum of its cash parts: its lines in cash accounts, and the cash
+    /// parts of its lines in credit accounts (SPEC 20.2).
     cash: i64,
-    /// net(K) per credit account, keyed by the account's creation order.
+    /// net(K) per credit account, keyed by the account's creation order: the
+    /// sum of the credit parts of its lines in K.
     credit: BTreeMap<usize, i64>,
+}
+
+/// Adds `amount` to `month`'s entry in `map`.
+fn add_to(map: &mut BTreeMap<Month, i64>, month: Month, amount: i64) {
+    *map.entry(month).or_insert(0) += amount;
 }
 
 /// A month map holding a category's assigned amounts (SPEC 11.2), each put
@@ -128,7 +137,7 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
-    fn gather(plan: &'a Plan, assigned: &Assigned) -> Self {
+    fn gather(plan: &'a Plan, assigned: &Assigned, cut: &CutLines<'a>) -> Self {
         let raw = plan
             .categories
             .values()
@@ -148,12 +157,12 @@ impl<'a> Lines<'a> {
             cash_advances: BTreeMap::new(),
         };
         for t in plan.transactions.values() {
-            lines.add(plan, t);
+            lines.add(plan, cut, t);
         }
         lines
     }
 
-    fn add(&mut self, plan: &Plan, t: &'a Transaction) {
+    fn add(&mut self, plan: &Plan, cut: &CutLines<'a>, t: &'a Transaction) {
         // Accounts are numbered by creation order, the order credit
         // funding follows.
         let (ai, _, account) = plan
@@ -166,49 +175,60 @@ impl<'a> Lines<'a> {
             return;
         }
         let month = Month::of_date(&t.date);
-        // A transfer between a cash and a credit account: the credit
-        // half decides what happens (SPEC 12.5).
-        if kind.is_credit()
-            && let Some(other) = &t.transfer_account_id
-            && plan
-                .accounts
-                .get(other)
-                .expect("a transfer's other account exists")
-                .kind
-                .is_cash()
+        let parts = cut
+            .get(t.id.as_str())
+            .expect("an on-budget transaction has its parts (SPEC 20.1)");
+        if let Some(other_id) = &t.transfer_account_id
+            && kind.is_credit()
         {
-            if t.amount > 0 {
-                *self
-                    .payment_activity
-                    .entry(ai)
-                    .or_default()
-                    .entry(month)
-                    .or_insert(0) -= t.amount;
-            } else {
-                *self.cash_advances.entry(month).or_insert(0) -= t.amount;
+            let other = plan
+                .accounts
+                .get(other_id)
+                .expect("a transfer's other account exists")
+                .kind;
+            if other.is_cash() {
+                // The credit part decides (SPEC 20.3, 12.5): a positive one
+                // is a payment, a negative one a cash advance.
+                let credit = parts[0].credit;
+                if credit > 0 {
+                    add_to(self.payment_activity.entry(ai).or_default(), month, -credit);
+                } else {
+                    add_to(&mut self.cash_advances, month, -credit);
+                }
+            } else if other.is_credit() && t.amount > 0 {
+                // Between two cards, counted once from the receiving half
+                // (SPEC 20.4): n is how much money in credit the two gained.
+                let other_half = t
+                    .transfer_transaction_id
+                    .as_deref()
+                    .expect("a transfer has its other half");
+                let n = parts[0].cash + cut[other_half][0].cash;
+                if n > 0 {
+                    add_to(&mut self.cash_advances, month, n);
+                } else if n < 0 {
+                    add_to(self.payment_activity.entry(ai).or_default(), month, n);
+                }
             }
         }
-        let mut line = |category: Key<'a>, amount: i64| {
+        let mut line = |category: Key<'a>, part: Parts| {
             if category == Some(READY_TO_ASSIGN) {
-                // In a credit account it changes nothing (SPEC 12.6).
-                if kind.is_cash() {
-                    *self.income.entry(month).or_insert(0) += amount;
-                }
+                // Only the cash part is income; a credit part changes nothing
+                // (SPEC 20.2, 12.6).
+                add_to(&mut self.income, month, part.cash);
             } else if let Some(map) = self.raw.get_mut(&category) {
                 let r = map.entry(month).or_default();
-                if kind.is_credit() {
-                    *r.credit.entry(ai).or_insert(0) += amount;
-                } else {
-                    r.cash += amount;
+                r.cash += part.cash;
+                if part.credit != 0 {
+                    *r.credit.entry(ai).or_insert(0) += part.credit;
                 }
             }
         };
         if !t.subtransactions.is_empty() {
-            for s in &t.subtransactions {
-                line(Some(&s.category_id), s.amount);
+            for (s, &part) in t.subtransactions.iter().zip(parts) {
+                line(Some(&s.category_id), part);
             }
         } else if t.category_id.is_some() || plan.is_uncategorized(t) {
-            line(t.category_id.as_deref(), t.amount);
+            line(t.category_id.as_deref(), parts[0]);
         }
     }
 
@@ -231,12 +251,7 @@ impl<'a> Lines<'a> {
                     left -= take;
                     let delta = take - net.max(0);
                     if delta != 0 {
-                        *self
-                            .payment_activity
-                            .entry(ai)
-                            .or_default()
-                            .entry(m)
-                            .or_insert(0) += delta;
+                        add_to(self.payment_activity.entry(ai).or_default(), m, delta);
                     }
                 }
                 let activity = r.cash + r.credit.values().sum::<i64>();
@@ -257,7 +272,8 @@ impl<'a> Lines<'a> {
 impl<'a> Budget<'a> {
     pub fn new(plan: &'a Plan) -> Self {
         let assigned = plan.assigned();
-        let mut lines = Lines::gather(plan, &assigned);
+        let cut = cut_lines(plan);
+        let mut lines = Lines::gather(plan, &assigned, &cut);
         let mut cells = lines.settle();
 
         // Payment categories (SPEC 12.1, 12.4).

@@ -32,6 +32,7 @@ use http_body_util::BodyExt;
 mod api;
 mod budget;
 mod calendar;
+mod cut;
 mod error;
 mod fields;
 mod import;
