@@ -499,7 +499,7 @@ pub async fn update(
     // (SPEC 3.11, 15.10).
     let t = store.change_plan(&plan_id, |plan| {
         if let Some(id) = dropped_partner {
-            plan.transactions.shift_remove(&id);
+            plan.remove_transaction(&id);
         }
         t.payee_id = resolve_payee(plan, d.payee);
         if keeps_partner {
@@ -535,9 +535,9 @@ pub async fn delete(
     let partner = t.transfer_transaction_id.clone();
     store.change_plan(&plan_id, |plan| {
         if let Some(partner) = partner {
-            plan.transactions.shift_remove(&partner);
+            plan.remove_transaction(&partner);
         }
-        plan.transactions.shift_remove(&transaction_id);
+        plan.remove_transaction(&transaction_id);
     })?;
     Ok(StatusCode::NO_CONTENT)
 }

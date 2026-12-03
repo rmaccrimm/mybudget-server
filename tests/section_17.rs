@@ -209,6 +209,32 @@ fn a_repeated_id_is_a_duplicate_across_statements() {
 }
 
 #[test]
+fn deleting_a_transaction_forgets_its_import_id() {
+    let f = Fx::new();
+    let shop = f.shop();
+    let statements = json!([{"account_id": f.checking}]);
+    let first = expect(f.import(FILE.as_bytes(), &statements), 200);
+    let city_power = first["statements"][0]["imported"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deleted = delete(&f.s, &f.path(&format!("transactions/{city_power}")));
+    assert_eq!(deleted.status, 204);
+
+    // The shop and the payroll still hold their ids, so they are duplicates;
+    // the deleted City Power transaction's id is forgotten, so it's created
+    // again (SPEC 17.9).
+    let again = expect(f.import(FILE.as_bytes(), &statements), 200);
+    let entry = &again["statements"][0];
+    let duplicates = entry["duplicates"].as_array().unwrap();
+    assert_eq!(duplicates.len(), 2);
+    assert_eq!(duplicates[0]["transaction_id"], shop["id"]);
+    let imported = entry["imported"].as_array().unwrap();
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0]["import"]["payee_name"], "CITY POWER & LIGHT");
+}
+
+#[test]
 fn bad_requests() {
     let f = Fx::new();
     let a = &f.checking;

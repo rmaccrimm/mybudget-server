@@ -870,6 +870,26 @@ impl Plan {
             .any(|t| t.has_category(category_id))
     }
 
+    /// Deletes a transaction. Its account forgets its import id, unless
+    /// another transaction in the account still has it, so a later import
+    /// creates that bank transaction again (SPEC 17.9).
+    pub fn remove_transaction(&mut self, transaction_id: &str) {
+        let Some(removed) = self.transactions.shift_remove(transaction_id) else {
+            return;
+        };
+        let Some(import) = removed.import else {
+            return;
+        };
+        let import_id = &import.data.id;
+        let still_held = self.transactions.values().any(|t| {
+            t.account_id == removed.account_id
+                && t.import.as_ref().is_some_and(|i| i.data.id == *import_id)
+        });
+        if !still_held && let Some(ids) = self.import_ids.get_mut(&removed.account_id) {
+            ids.remove(import_id);
+        }
+    }
+
     /// Deletes a user category with its targets (SPEC 13.3, 18.7). With
     /// `reassign_to`, its transactions, subtransactions and assignments move
     /// to that category, which adds its `assigned` to that category's month
