@@ -66,6 +66,8 @@ pub enum Outcome {
     Matched(String),
     /// It was skipped as a duplicate (SPEC 17.9).
     Duplicate(Duplicate),
+    /// It was skipped as dated before the account's start (SPEC 17.17).
+    BeforeStart(BankData),
 }
 
 /// A bank transaction skipped as a duplicate, and the transaction it
@@ -146,6 +148,8 @@ struct Progress {
 /// is known only once the whole import is done, so [`Plan::result`] finds it
 /// then.
 enum Action {
+    /// It's dated before the account's start (SPEC 17.17).
+    BeforeStart,
     /// Its import id is one the account has had (SPEC 17.9's first check).
     HadId,
     /// It's paired with a transaction imported before (the second check).
@@ -172,6 +176,28 @@ impl Plan {
     /// account has been deleted (SPEC 17.6).
     pub fn remembered(&self, statement: &Statement) -> Option<&ImportOptions> {
         self.import_options.get(&StatementKey::of(statement))
+    }
+
+    /// Whether the transaction's payee is named `name`.
+    fn payee_is_named(&self, t: &Transaction, name: &str) -> bool {
+        t.payee_id
+            .as_ref()
+            .is_some_and(|id| self.payees[id].name == name)
+    }
+
+    /// The account's start (SPEC 17.17): the date of its earliest starting
+    /// balance transaction entered by hand, if it has one. Dates are
+    /// `YYYY-MM-DD` strings, which sort in calendar order.
+    fn start_of(&self, account_id: &str) -> Option<&str> {
+        self.transactions
+            .values()
+            .filter(|t| {
+                t.account_id == account_id
+                    && t.import.is_none()
+                    && self.payee_is_named(t, STARTING_BALANCE_PAYEE)
+            })
+            .map(|t| t.date.as_str())
+            .min()
     }
 
     /// Imports `statements`, each as `requests` says, or not at all for a
@@ -258,6 +284,18 @@ impl Plan {
             .map(|(t, id)| bank_data(t, id, &options))
             .collect();
 
+        // Bank transactions dated before the start are skipped before any
+        // check, and take no part in them (SPEC 17.17).
+        let start = self.start_of(&account_id).map(str::to_owned);
+        let before_start: Vec<bool> = bank
+            .iter()
+            .map(|b| {
+                start
+                    .as_deref()
+                    .is_some_and(|start| b.date.as_str() < start)
+            })
+            .collect();
+
         // The first check runs over every transaction before the second.
         // An id counts as had from an earlier bank transaction in this
         // import into the account, too, whatever became of that one.
@@ -265,7 +303,11 @@ impl Plan {
         let seen = progress.seen.entry(account_id.clone()).or_default();
         let had_id: Vec<bool> = bank
             .iter()
-            .map(|b| {
+            .zip(&before_start)
+            .map(|(b, &before)| {
+                if before {
+                    return false;
+                }
                 let earlier_in_import = !seen.insert(b.id.clone());
                 earlier_in_import || had.is_some_and(|had| had.contains(&b.id))
             })
@@ -279,8 +321,10 @@ impl Plan {
         }
 
         let mut outcomes = Vec::with_capacity(bank.len());
-        for (data, had_id) in bank.into_iter().zip(had_id) {
-            let action = if had_id {
+        for ((data, before), had_id) in bank.into_iter().zip(before_start).zip(had_id) {
+            let action = if before {
+                Action::BeforeStart
+            } else if had_id {
                 Action::HadId
             } else if let Some(paired) = (!not_duplicates.contains(&data.id))
                 .then(|| self.earlier_duplicate(&account_id, &data, &progress.unpaired))
@@ -339,10 +383,8 @@ impl Plan {
         let candidates = self.transactions.values().filter(|t| {
             t.account_id == account_id
                 && t.import.is_none()
-                && !t.payee_id.as_ref().is_some_and(|id| {
-                    let name = &self.payees[id].name;
-                    name == STARTING_BALANCE_PAYEE || name == RECONCILIATION_PAYEE
-                })
+                && !self.payee_is_named(t, STARTING_BALANCE_PAYEE)
+                && !self.payee_is_named(t, RECONCILIATION_PAYEE)
                 && t.amount == data.amount
                 && days_apart(&t.date, &data.date) <= 10
         });
@@ -418,6 +460,7 @@ impl Plan {
         let outcomes = actions
             .into_iter()
             .map(|(data, action)| match action {
+                Action::BeforeStart => Outcome::BeforeStart(data),
                 Action::Imported(id) => Outcome::Imported(id),
                 Action::Matched(id) => Outcome::Matched(id),
                 Action::Paired(id) => Outcome::Duplicate(Duplicate {

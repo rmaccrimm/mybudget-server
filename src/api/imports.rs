@@ -19,7 +19,7 @@ use crate::import::{
     Duplicate, ImportOptions, Outcome, StatementRequest, StatementResult, fingerprint, import_ids,
 };
 use crate::json::Json as JsonValue;
-use crate::model::{ById, Plan, Transaction};
+use crate::model::{BankData, ById, Plan, Transaction};
 use crate::ofx::{self, BankTransaction, Statement};
 
 /// A file as 17.1 gives it, read.
@@ -182,6 +182,7 @@ impl OutcomePreview {
             Outcome::Imported(_) => ("new", None),
             Outcome::Matched(id) => ("matched", Some(id.clone())),
             Outcome::Duplicate(duplicate) => ("duplicate", duplicate.transaction_id.clone()),
+            Outcome::BeforeStart(_) => ("before_start", None),
         };
         Self {
             status,
@@ -260,6 +261,7 @@ struct StatementImported {
     imported: Vec<Transaction>,
     matched: Vec<Transaction>,
     duplicates: Vec<Duplicate>,
+    before_start: Vec<BankData>,
 }
 
 impl StatementImported {
@@ -269,11 +271,13 @@ impl StatementImported {
         let mut imported = Vec::new();
         let mut matched = Vec::new();
         let mut duplicates = Vec::new();
+        let mut before_start = Vec::new();
         for outcome in result.outcomes {
             match outcome {
                 Outcome::Imported(id) => imported.push(plan.transactions[&id].clone()),
                 Outcome::Matched(id) => matched.push(plan.transactions[&id].clone()),
                 Outcome::Duplicate(duplicate) => duplicates.push(duplicate),
+                Outcome::BeforeStart(data) => before_start.push(data),
             }
         }
         Self {
@@ -281,6 +285,7 @@ impl StatementImported {
             imported,
             matched,
             duplicates,
+            before_start,
         }
     }
 }

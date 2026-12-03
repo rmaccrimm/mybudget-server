@@ -82,6 +82,7 @@ fn import_matches_creates_and_skips_duplicates() {
     let entry = &result["statements"][0];
     assert_eq!(entry["account_id"], f.checking.as_str());
     assert_eq!(entry["duplicates"], json!([]));
+    assert_eq!(entry["before_start"], json!([]));
     let matched = &entry["matched"][0];
     assert_eq!(matched["id"], shop["id"]);
     assert_eq!(matched["cleared"], "cleared");
@@ -335,4 +336,110 @@ fn imports_persist_and_migrate() {
     let entry = &fresh["statements"][0];
     assert_eq!(entry["duplicates"], json!([]));
     assert_eq!(entry["matched"].as_array().unwrap().len(), 3);
+}
+
+/// A Checking account in plan `p` with no other transactions, whose starting
+/// balance is dated `start`.
+fn checking_from(s: &Server, p: &str, start: &str) -> String {
+    let body = json!({"name": "Checking", "type": "checking",
+                      "starting_balance": 2_500_000, "starting_date": start});
+    id(&expect(
+        post(s, &format!("/plans/{p}/accounts"), &body.to_string()),
+        201,
+    ))
+}
+
+/// The path of the starting balance's transaction, the plan's only one here.
+fn starting_balance_path(s: &Server, p: &str) -> String {
+    let all = expect(get(s, &format!("/plans/{p}/transactions")), 200);
+    format!("/plans/{p}/transactions/{}", id(&all[0]))
+}
+
+/// Moves the start to `date` by editing the starting balance's date (SPEC 8.6).
+fn move_start(s: &Server, p: &str, date: &str) {
+    let path = starting_balance_path(s, p);
+    expect(patch(s, &path, &json!({"date": date}).to_string()), 200);
+}
+
+/// SPEC 17.17: a bank transaction dated before the start is skipped, listed
+/// in `before_start`, and never a duplicate, so it's skipped again next time.
+#[test]
+fn a_transaction_before_the_start_is_skipped_and_never_a_duplicate() {
+    let f = Fx::new();
+    move_start(&f.s, &f.p, "2026-10-15");
+    let statements = json!([{"account_id": f.checking}]);
+
+    let preview = expect(
+        f.post(
+            "imports/preview",
+            &json!({"file": encode(FILE.as_bytes()), "statements": statements}),
+        ),
+        200,
+    );
+    let statuses: Vec<&str> = preview["statements"][0]["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["outcome"]["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["before_start", "new", "new"]);
+
+    let entry = expect(f.import(FILE.as_bytes(), &statements), 200)["statements"][0].clone();
+    assert_eq!(
+        entry["before_start"],
+        json!([{"id": "202610050001", "date": "2026-10-05", "amount": -120_000,
+                "payee_name": "CORNER SHOP #42", "memo": "POS PURCHASE"}])
+    );
+    assert_eq!(entry["duplicates"], json!([]));
+    assert_eq!(entry["matched"], json!([]));
+    assert_eq!(entry["imported"].as_array().unwrap().len(), 2);
+
+    let again = expect(f.import(FILE.as_bytes(), &statements), 200)["statements"][0].clone();
+    assert_eq!(again["before_start"].as_array().unwrap().len(), 1);
+    assert_eq!(again["duplicates"].as_array().unwrap().len(), 2);
+}
+
+/// SPEC 17.17: a start moved earlier, or a deleted starting balance, takes
+/// effect at the next import, including after a restart.
+#[test]
+fn a_moved_or_deleted_start_takes_effect_at_the_next_import_after_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start_on(dir.path());
+    let p = new_plan(&s);
+    let checking = checking_from(&s, &p, "2026-10-15");
+    let imports = format!("/plans/{p}/imports");
+    let import = json!({"file": encode(FILE.as_bytes()),
+                        "statements": [{"account_id": checking}]})
+    .to_string();
+    let entry = expect(post(&s, &imports, &import), 200)["statements"][0].clone();
+    assert_eq!(entry["before_start"].as_array().unwrap().len(), 1);
+    assert_eq!(entry["imported"].as_array().unwrap().len(), 2);
+    drop(s);
+
+    // Moving the start earlier lets the skipped transaction in.
+    let s = start_on(dir.path());
+    move_start(&s, &p, "2026-10-01");
+    drop(s);
+    let s = start_on(dir.path());
+    let entry = expect(post(&s, &imports, &import), 200)["statements"][0].clone();
+    assert_eq!(entry["before_start"], json!([]));
+    assert_eq!(entry["imported"].as_array().unwrap().len(), 1);
+    assert_eq!(entry["duplicates"].as_array().unwrap().len(), 2);
+    drop(s);
+
+    // Deleting the starting balance removes the start.
+    let s = start_on(dir.path());
+    let p = new_plan(&s);
+    let checking = checking_from(&s, &p, "2026-10-15");
+    let path = starting_balance_path(&s, &p);
+    assert_eq!(delete(&s, &path).status, 204);
+    drop(s);
+    let s = start_on(dir.path());
+    let imports = format!("/plans/{p}/imports");
+    let import = json!({"file": encode(FILE.as_bytes()),
+                        "statements": [{"account_id": checking}]})
+    .to_string();
+    let entry = expect(post(&s, &imports, &import), 200)["statements"][0].clone();
+    assert_eq!(entry["before_start"], json!([]));
+    assert_eq!(entry["imported"].as_array().unwrap().len(), 3);
 }
