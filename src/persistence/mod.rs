@@ -12,8 +12,8 @@
 mod names;
 mod records;
 
-use rusqlite::{Connection, OpenFlags};
-use rusqlite_migration::{M, Migrations};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
+use rusqlite_migration::{HookError, HookResult, M, Migrations};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::error::Error;
@@ -23,28 +23,63 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::model::{Plan, PlanInfo};
+use crate::ofx;
 use names::{file_names, safe_name};
 use records::{read_plan, write_plan};
 
 /// Every schema version's migration: version `n` is the state after the
 /// first `n` (SPEC 15.8). A shipped migration never changes; each change to
 /// what a plan file holds adds one.
-const MIGRATIONS: &[M] = &[
-    M::up(include_str!("../../migrations/01-plans/up.sql"))
-        .down(include_str!("../../migrations/01-plans/down.sql")),
-    M::up(include_str!("../../migrations/02-imports/up.sql"))
-        .down(include_str!("../../migrations/02-imports/down.sql")),
-    M::up(include_str!("../../migrations/03-targets/up.sql"))
-        .down(include_str!("../../migrations/03-targets/down.sql")),
-    M::up(include_str!("../../migrations/04-pending-imports/up.sql"))
-        .down(include_str!("../../migrations/04-pending-imports/down.sql")),
-];
-
-/// The schema version this server writes.
-const LATEST: usize = MIGRATIONS.len();
-
 fn migrations() -> Migrations<'static> {
-    Migrations::from_slice(MIGRATIONS)
+    Migrations::new(vec![
+        M::up(include_str!("../../migrations/01-plans/up.sql"))
+            .down(include_str!("../../migrations/01-plans/down.sql")),
+        M::up(include_str!("../../migrations/02-imports/up.sql"))
+            .down(include_str!("../../migrations/02-imports/down.sql")),
+        M::up(include_str!("../../migrations/03-targets/up.sql"))
+            .down(include_str!("../../migrations/03-targets/down.sql")),
+        M::up(include_str!("../../migrations/04-pending-imports/up.sql"))
+            .down(include_str!("../../migrations/04-pending-imports/down.sql")),
+        M::up(include_str!("../../migrations/05-checked-links/up.sql"))
+            .down_with_hook(
+                include_str!("../../migrations/05-checked-links/down.sql"),
+                count_pending_transactions,
+            )
+            // SQLite's own check of the links, so a file whose links don't
+            // hold fails to upgrade and is left as it was (SPEC 15.7, 15.8).
+            .foreign_key_check(),
+    ])
+}
+
+/// The schema version this server writes: the number of [`migrations`].
+const LATEST: usize = 5;
+
+/// Migration 5's downgrade hook (SPEC 15.9, 19.1). Version 4 keeps each
+/// pending import's transaction count, which SQL can't work out from the
+/// file, so the count is read here into `pending_transaction_count`, which the
+/// migration's down script copies from and drops.
+fn count_pending_transactions(tx: &Transaction) -> HookResult {
+    tx.execute_batch(
+        "CREATE TEMP TABLE pending_transaction_count (
+             id                TEXT    NOT NULL PRIMARY KEY,
+             transaction_count INTEGER NOT NULL
+         ) STRICT;",
+    )?;
+    let files: Vec<(String, Vec<u8>)> = tx
+        .prepare("SELECT id, file FROM pending_file_import")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, file) in files {
+        // Each file was read when it was upgraded to version 5, so it's OFX.
+        // read_plan has checked the file is OFX before a migration runs.
+        let statements = ofx::read(&file).map_err(HookError::Hook)?;
+        tx.execute(
+            "INSERT INTO temp.pending_transaction_count (id, transaction_count) \
+             VALUES (?1, ?2)",
+            params![id, ofx::transaction_count(&statements)],
+        )?;
+    }
+    Ok(())
 }
 
 /// Why a file couldn't be used, or a change couldn't be saved. Only shown on
@@ -193,9 +228,12 @@ fn prepare(path: &Path) -> Result<(), Failure> {
 }
 
 /// Writes the changes from `old` to `new` in one `SQLite` transaction, so the
-/// file gets all of them or none (SPEC 15.10).
+/// file gets all of them or none (SPEC 15.10). Foreign keys are checked, since
+/// a link that doesn't hold is a change that can't be saved; the pragma does
+/// nothing once the transaction has begun, so it's set first.
 fn write_file(path: &Path, old: Option<&Plan>, new: &Plan) -> Result<(), Failure> {
     let mut conn = connect(path)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
     let tx = conn.transaction()?;
     write_plan(&tx, old, new)?;
     Ok(tx.commit()?)
@@ -432,4 +470,72 @@ fn parse_version(text: &str) -> Option<usize> {
 fn migrate_file(file: &Path, target: usize) -> Result<(), Failure> {
     read_plan_file(file, upgrade)?;
     Ok(migrations().to_version(&mut connect(file)?, target)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new file upgraded to the latest version is at `LATEST`, so the
+    /// constant names the last migration (SPEC 15.8).
+    #[test]
+    fn latest_is_the_last_migration() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), LATEST);
+    }
+
+    /// The checks refuse what the server never writes, such as a date that
+    /// isn't real or a currency in lower case (SPEC 3.8, 3.9, 4.1), and take
+    /// what it writes.
+    #[test]
+    fn checks_refuse_values_the_server_never_writes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO plan VALUES ('p', 'Household', 'USD', 1); \
+             INSERT INTO account (id, position, name, type, closed, note) \
+             VALUES ('a', 1, 'Checking', 'checking', 0, NULL);",
+        )
+        .unwrap();
+        for sql in [
+            "INSERT INTO plan VALUES ('q', 'Other', 'usd', 1)",
+            "INSERT INTO plan VALUES ('q', 'Other', 'US', 1)",
+            "INSERT INTO account (id, position, name, type, closed, note) \
+             VALUES ('b', 2, 'Savings', 'Checking', 0, NULL)",
+            "INSERT INTO account (id, position, name, type, closed, note) \
+             VALUES ('b', 2, '', 'checking', 0, NULL)",
+            "INSERT INTO transactions (id, position, account_id, date, amount, cleared, approved) \
+             VALUES ('t', 1, 'a', '2026-02-30', 0, 'uncleared', 0)",
+            "INSERT INTO transactions (id, position, account_id, date, amount, cleared, approved) \
+             VALUES ('t', 1, 'a', '2026-10-05', 0, 'uncleared', 2)",
+            "INSERT INTO assignment_history (id, position, category_id, month, date, amount) \
+             VALUES ('h', 1, 'ready_to_assign', '2026-13', '2026-10-01', 0)",
+            "INSERT INTO import_file_hash (sha256) VALUES ('ABC')",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "accepted: {sql}");
+        }
+        conn.execute_batch(
+            "INSERT INTO transactions (id, position, account_id, date, amount, cleared, approved) \
+             VALUES ('t', 1, 'a', '2026-10-05', 0, 'uncleared', 0); \
+             INSERT INTO assignment_history (id, position, category_id, month, date, amount) \
+             VALUES ('h', 2, 'ready_to_assign', '2026-10', '2026-10-01', 5);",
+        )
+        .unwrap();
+    }
+
+    /// A version 4 file with a transaction in an account it doesn't have
+    /// doesn't upgrade, and stays at version 4 (SPEC 15.7, 15.8).
+    #[test]
+    fn a_version_4_file_with_a_broken_link_does_not_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 4).unwrap();
+        conn.execute_batch(
+            "INSERT INTO transactions (id, position, account_id, date, amount, cleared, approved) \
+             VALUES ('t', 1, 'no-such-account', '2026-10-01', 0, 'uncleared', 0);",
+        )
+        .unwrap();
+        assert!(migrations().to_latest(&mut conn).is_err());
+        assert_eq!(schema_version(&conn).unwrap(), 4);
+    }
 }

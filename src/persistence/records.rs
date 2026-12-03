@@ -1,26 +1,28 @@
-//! Plans as rows of a plan file's tables (schema version 4, in
-//! `migrations/01-plans` to `migrations/04-pending-imports`).
+//! Plans as rows of a plan file's tables (schema version 5, in
+//! `migrations/01-plans` to `migrations/05-checked-links`).
 //!
 //! Each kind of object is a [`Record`]: a row of its own table with an `id`,
-//! a `position` giving its list order, and a column for each field. Saving a
+//! a `position` giving its list order, and a column for each field the file
+//! stores. A field another table already holds, such as an account's transfer
+//! payee, is read from that table and not stored again (SPEC 15.13). Saving a
 //! change writes only the rows that differ from what the file holds.
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use std::collections::{BTreeSet, HashMap};
 
-use rusqlite::{Connection, Row, params};
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
 
 use super::Failure;
-use crate::calendar::{self, Month};
+use crate::calendar::Month;
 use crate::import::{ImportOptions, StatementKey};
 use crate::model::{
-    Account, AccountType, Assignment, BankData, Category, Cleared, FlagColor, Goal, Group, Import,
-    Payee, PendingImport, Plan, PlanInfo, READY_TO_ASSIGN, Subtransaction, Table, Target,
-    TargetType, Transaction,
+    Account, AccountType, Assignment, BankData, Category, Cleared, FlagColor, Goal, Group,
+    INFLOW_GROUP, Import, Payee, PendingImport, Plan, PlanInfo, READY_TO_ASSIGN, Subtransaction,
+    Table, Target, TargetType, Transaction,
 };
-use crate::ofx::StatementType;
+use crate::ofx::{self, StatementType};
 
 /// Stores serde enums by their wire names, such as `creditCard`, so a plan
 /// file reads like the API.
@@ -38,7 +40,9 @@ macro_rules! wire_name_columns {
         impl FromSql for $t {
             fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
                 Self::deserialize(value.as_str()?.into_deserializer())
-                    .map_err(|e: serde::de::value::Error| FromSqlError::Other(e.into()))
+                    .map_err(|e: serde::de::value::Error| {
+                        rusqlite::types::FromSqlError::Other(e.into())
+                    })
             }
         }
     )*};
@@ -57,20 +61,37 @@ impl FromSql for Month {
         value
             .as_str()?
             .parse()
-            .map_err(|_| FromSqlError::Other("not a month YYYY-MM".into()))
+            .map_err(|_| rusqlite::types::FromSqlError::Other("not a month YYYY-MM".into()))
     }
+}
+
+/// Reads a column a file whose links hold never leaves NULL. A NULL there
+/// means the file lacks `problem`, which stops it being read (SPEC 15.7).
+fn required<T: FromSql>(row: &Row, column: &str, problem: &str) -> rusqlite::Result<T> {
+    row.get::<_, Option<T>>(column)?.ok_or_else(|| {
+        let index = row.as_ref().column_index(column).unwrap_or(0);
+        rusqlite::Error::FromSqlConversionFailure(index, Type::Null, problem.into())
+    })
 }
 
 /// An object kept as a row of its own table, which has an `id` primary key
 /// and a unique `position`: listing the rows by `position` lists the objects
 /// in their order.
 trait Record: PartialEq + Sized {
+    /// The table the object's row is in, which saves write to.
     const TABLE: &str;
+    /// Selects one row per object, with the columns [`Record::from_row`]
+    /// reads. [`read_table`] adds the order.
+    const SELECT: &str;
+    /// Ids of rows the file keeps for the server's own use, which are not
+    /// objects of the plan (SPEC 7.7). They are never read or written.
+    const SEEDS: &[&str] = &[];
 
     fn id(&self) -> &str;
 
-    /// The row's other columns, and their values.
-    fn columns(&self) -> Vec<(&'static str, &dyn ToSql)>;
+    /// The row's other columns, and their values. `conn` is for a value the
+    /// file keeps as the id of another row (see [`PendingImport`]).
+    fn columns(&self, conn: &Connection) -> rusqlite::Result<Vec<(&'static str, ToSqlOutput<'_>)>>;
 
     fn from_row(row: &Row) -> rusqlite::Result<Self>;
 
@@ -87,21 +108,28 @@ trait Record: PartialEq + Sized {
 }
 
 impl Record for Account {
-    const TABLE: &str = "accounts";
+    const TABLE: &str = "account";
+    // The transfer payee and payment category are the rows that refer to the
+    // account (SPEC 5.5, 6.1), so they are read from there.
+    const SELECT: &str = "SELECT a.id, a.name, a.type, a.closed, a.note, \
+        (SELECT p.id FROM payee AS p WHERE p.transfer_account_id = a.id) AS transfer_payee_id, \
+        (SELECT c.id FROM category AS c WHERE c.payment_account_id = a.id) AS payment_category_id \
+        FROM account AS a";
 
     fn id(&self) -> &str {
         &self.id
     }
 
-    fn columns(&self) -> Vec<(&'static str, &dyn ToSql)> {
-        vec![
-            ("name", &self.name),
-            ("type", &self.kind),
-            ("closed", &self.closed),
-            ("note", &self.note),
-            ("transfer_payee_id", &self.transfer_payee_id),
-            ("payment_category_id", &self.payment_category_id),
-        ]
+    fn columns(
+        &self,
+        _conn: &Connection,
+    ) -> rusqlite::Result<Vec<(&'static str, ToSqlOutput<'_>)>> {
+        Ok(vec![
+            ("name", self.name.to_sql()?),
+            ("type", self.kind.to_sql()?),
+            ("closed", self.closed.to_sql()?),
+            ("note", self.note.to_sql()?),
+        ])
     }
 
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -111,24 +139,32 @@ impl Record for Account {
             kind: row.get("type")?,
             closed: row.get("closed")?,
             note: row.get("note")?,
-            transfer_payee_id: row.get("transfer_payee_id")?,
+            transfer_payee_id: required(
+                row,
+                "transfer_payee_id",
+                "an account has no transfer payee",
+            )?,
             payment_category_id: row.get("payment_category_id")?,
         })
     }
 }
 
 impl Record for Payee {
-    const TABLE: &str = "payees";
+    const TABLE: &str = "payee";
+    const SELECT: &str = "SELECT * FROM payee";
 
     fn id(&self) -> &str {
         &self.id
     }
 
-    fn columns(&self) -> Vec<(&'static str, &dyn ToSql)> {
-        vec![
-            ("name", &self.name),
-            ("transfer_account_id", &self.transfer_account_id),
-        ]
+    fn columns(
+        &self,
+        _conn: &Connection,
+    ) -> rusqlite::Result<Vec<(&'static str, ToSqlOutput<'_>)>> {
+        Ok(vec![
+            ("name", self.name.to_sql()?),
+            ("transfer_account_id", self.transfer_account_id.to_sql()?),
+        ])
     }
 
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -141,18 +177,23 @@ impl Record for Payee {
 }
 
 impl Record for Group {
-    const TABLE: &str = "category_groups";
+    const TABLE: &str = "category_group";
+    const SELECT: &str = "SELECT * FROM category_group";
+    const SEEDS: &[&str] = &[INFLOW_GROUP];
 
     fn id(&self) -> &str {
         &self.id
     }
 
-    fn columns(&self) -> Vec<(&'static str, &dyn ToSql)> {
-        vec![
-            ("name", &self.name),
-            ("hidden", &self.hidden),
-            ("internal", &self.internal),
-        ]
+    fn columns(
+        &self,
+        _conn: &Connection,
+    ) -> rusqlite::Result<Vec<(&'static str, ToSqlOutput<'_>)>> {
+        Ok(vec![
+            ("name", self.name.to_sql()?),
+            ("hidden", self.hidden.to_sql()?),
+            ("internal", self.internal.to_sql()?),
+        ])
     }
 
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -166,23 +207,28 @@ impl Record for Group {
 }
 
 impl Record for Category {
-    const TABLE: &str = "categories";
+    const TABLE: &str = "category";
+    const SELECT: &str = "SELECT * FROM category";
+    const SEEDS: &[&str] = &[READY_TO_ASSIGN];
 
     fn id(&self) -> &str {
         &self.id
     }
 
-    fn columns(&self) -> Vec<(&'static str, &dyn ToSql)> {
-        vec![
-            ("group_id", &self.group_id),
-            ("name", &self.name),
-            ("hidden", &self.hidden),
-            ("note", &self.note),
-            ("payment_account_id", &self.payment_account_id),
-        ]
+    fn columns(
+        &self,
+        _conn: &Connection,
+    ) -> rusqlite::Result<Vec<(&'static str, ToSqlOutput<'_>)>> {
+        Ok(vec![
+            ("group_id", self.group_id.to_sql()?),
+            ("name", self.name.to_sql()?),
+            ("hidden", self.hidden.to_sql()?),
+            ("note", self.note.to_sql()?),
+            ("payment_account_id", self.payment_account_id.to_sql()?),
+        ])
     }
 
-    /// The category without its targets, which [`read_plan`] reads from
+    /// The category without its targets, which [`read_categories`] reads from
     /// their own table.
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -199,7 +245,7 @@ impl Record for Category {
     fn write_parts(&self, conn: &Connection) -> rusqlite::Result<()> {
         Self::delete_parts(conn, &self.id)?;
         let mut insert = conn.prepare_cached(
-            "INSERT INTO category_targets \
+            "INSERT INTO category_target \
              (category_id, position, type, amount, by_date, start_month, end_month) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
@@ -218,7 +264,7 @@ impl Record for Category {
     }
 
     fn delete_parts(conn: &Connection, id: &str) -> rusqlite::Result<()> {
-        conn.prepare_cached("DELETE FROM category_targets WHERE category_id = ?1")?
+        conn.prepare_cached("DELETE FROM category_target WHERE category_id = ?1")?
             .execute([id])?;
         Ok(())
     }
@@ -226,18 +272,22 @@ impl Record for Category {
 
 impl Record for Assignment {
     const TABLE: &str = "assignment_history";
+    const SELECT: &str = "SELECT * FROM assignment_history";
 
     fn id(&self) -> &str {
         &self.id
     }
 
-    fn columns(&self) -> Vec<(&'static str, &dyn ToSql)> {
-        vec![
-            ("category_id", &self.category_id),
-            ("month", &self.month),
-            ("date", &self.date),
-            ("amount", &self.amount),
-        ]
+    fn columns(
+        &self,
+        _conn: &Connection,
+    ) -> rusqlite::Result<Vec<(&'static str, ToSqlOutput<'_>)>> {
+        Ok(vec![
+            ("category_id", self.category_id.to_sql()?),
+            ("month", self.month.to_sql()?),
+            ("date", self.date.to_sql()?),
+            ("amount", self.amount.to_sql()?),
+        ])
     }
 
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -252,23 +302,39 @@ impl Record for Assignment {
 }
 
 impl Record for PendingImport {
-    const TABLE: &str = "pending_imports";
+    const TABLE: &str = "pending_file_import";
+    // The fingerprint is the text of its row in `import_file_hash`.
+    const SELECT: &str = "SELECT p.id, p.file_name, p.account_id, p.received, h.sha256, p.file \
+        FROM pending_file_import AS p \
+        JOIN import_file_hash AS h ON h.id = p.import_file_hash_id";
 
     fn id(&self) -> &str {
         &self.id
     }
 
-    fn columns(&self) -> Vec<(&'static str, &dyn ToSql)> {
-        vec![
-            ("file_name", &self.file_name),
-            ("account_id", &self.account_id),
-            ("received", &self.received),
-            ("sha256", &self.sha256),
-            ("transaction_count", &self.transaction_count),
-            ("file", &self.file),
-        ]
+    /// The fingerprint is stored as its row's id, which is looked up here. Every
+    /// pending import's fingerprint is one the plan has had (SPEC 19.4), so
+    /// its row is there when the pending import is written.
+    fn columns(&self, conn: &Connection) -> rusqlite::Result<Vec<(&'static str, ToSqlOutput<'_>)>> {
+        let import_file_hash_id: i64 = conn.query_row(
+            "SELECT id FROM import_file_hash WHERE sha256 = ?1",
+            [&self.sha256],
+            |r| r.get(0),
+        )?;
+        Ok(vec![
+            ("file_name", self.file_name.to_sql()?),
+            ("account_id", self.account_id.to_sql()?),
+            ("received", self.received.to_sql()?),
+            (
+                "import_file_hash_id",
+                ToSqlOutput::from(import_file_hash_id),
+            ),
+            ("file", self.file.to_sql()?),
+        ])
     }
 
+    /// The pending import without its transaction count, which
+    /// [`check_pending_imports`] reads from the file.
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get("id")?,
@@ -276,7 +342,7 @@ impl Record for PendingImport {
             account_id: row.get("account_id")?,
             received: row.get("received")?,
             sha256: row.get("sha256")?,
-            transaction_count: row.get("transaction_count")?,
+            transaction_count: 0,
             file: row.get("file")?,
         })
     }
@@ -284,29 +350,41 @@ impl Record for PendingImport {
 
 impl Record for Transaction {
     const TABLE: &str = "transactions";
+    // The other half's account is the account of the row the transfer names
+    // (SPEC 9.1), so it's read from there.
+    const SELECT: &str = "SELECT t.id, t.account_id, t.date, t.amount, t.payee_id, \
+        t.category_id, t.memo, t.cleared, t.approved, t.flag_color, t.transfer_transaction_id, \
+        (SELECT o.account_id FROM transactions AS o WHERE o.id = t.transfer_transaction_id) \
+            AS transfer_account_id \
+        FROM transactions AS t";
 
     fn id(&self) -> &str {
         &self.id
     }
 
-    fn columns(&self) -> Vec<(&'static str, &dyn ToSql)> {
-        vec![
-            ("account_id", &self.account_id),
-            ("date", &self.date),
-            ("amount", &self.amount),
-            ("payee_id", &self.payee_id),
-            ("category_id", &self.category_id),
-            ("memo", &self.memo),
-            ("cleared", &self.cleared),
-            ("approved", &self.approved),
-            ("flag_color", &self.flag_color),
-            ("transfer_account_id", &self.transfer_account_id),
-            ("transfer_transaction_id", &self.transfer_transaction_id),
-        ]
+    fn columns(
+        &self,
+        _conn: &Connection,
+    ) -> rusqlite::Result<Vec<(&'static str, ToSqlOutput<'_>)>> {
+        Ok(vec![
+            ("account_id", self.account_id.to_sql()?),
+            ("date", self.date.to_sql()?),
+            ("amount", self.amount.to_sql()?),
+            ("payee_id", self.payee_id.to_sql()?),
+            ("category_id", self.category_id.to_sql()?),
+            ("memo", self.memo.to_sql()?),
+            ("cleared", self.cleared.to_sql()?),
+            ("approved", self.approved.to_sql()?),
+            ("flag_color", self.flag_color.to_sql()?),
+            (
+                "transfer_transaction_id",
+                self.transfer_transaction_id.to_sql()?,
+            ),
+        ])
     }
 
     /// The transaction without its subtransactions and its import, which
-    /// [`read_plan`] reads from their own tables.
+    /// [`read_transactions`] reads from their own tables.
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get("id")?,
@@ -329,7 +407,7 @@ impl Record for Transaction {
     fn write_parts(&self, conn: &Connection) -> rusqlite::Result<()> {
         Self::delete_parts(conn, &self.id)?;
         let mut insert = conn.prepare_cached(
-            "INSERT INTO subtransactions (transaction_id, position, amount, category_id, memo) \
+            "INSERT INTO subtransaction (transaction_id, position, amount, category_id, memo) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         for (position, s) in (1_i64..).zip(&self.subtransactions) {
@@ -337,7 +415,7 @@ impl Record for Transaction {
         }
         if let Some(Import { data, matched }) = &self.import {
             conn.prepare_cached(
-                "INSERT INTO transaction_imports \
+                "INSERT INTO import_file_transactions \
                  (transaction_id, import_id, date, amount, payee_name, memo, matched) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
@@ -355,9 +433,9 @@ impl Record for Transaction {
     }
 
     fn delete_parts(conn: &Connection, id: &str) -> rusqlite::Result<()> {
-        conn.prepare_cached("DELETE FROM subtransactions WHERE transaction_id = ?1")?
+        conn.prepare_cached("DELETE FROM subtransaction WHERE transaction_id = ?1")?
             .execute([id])?;
-        conn.prepare_cached("DELETE FROM transaction_imports WHERE transaction_id = ?1")?
+        conn.prepare_cached("DELETE FROM import_file_transactions WHERE transaction_id = ?1")?
             .execute([id])?;
         Ok(())
     }
@@ -411,25 +489,31 @@ fn write_table<R: Record>(
     Ok(())
 }
 
-/// Writes a row's columns in place, keeping its position.
+/// Writes a row's columns in place, keeping its position. Only a row the file
+/// holds is updated, so exactly one must change (SPEC 15.10): if none does,
+/// the change is an error rather than a lost row.
 fn update<R: Record>(conn: &Connection, row: &R) -> rusqlite::Result<()> {
-    let columns = row.columns();
+    let columns = row.columns(conn)?;
     let set: Vec<String> = columns
         .iter()
         .enumerate()
         .map(|(i, (name, _))| format!("{name} = ?{}", i + 2))
         .collect();
     let sql = format!("UPDATE {} SET {} WHERE id = ?1", R::TABLE, set.join(", "));
-    let id = row.id();
-    let values = std::iter::once(&id as &dyn ToSql).chain(columns.iter().map(|(_, v)| *v));
-    conn.prepare_cached(&sql)?
-        .execute(rusqlite::params_from_iter(values))?;
+    let mut values = vec![row.id().to_sql()?];
+    values.extend(columns.into_iter().map(|(_, v)| v));
+    let changed = conn
+        .prepare_cached(&sql)?
+        .execute(params_from_iter(&values))?;
+    if changed != 1 {
+        return Err(rusqlite::Error::StatementChangedRows(changed));
+    }
     row.write_parts(conn)
 }
 
 /// Writes a row at `position`, adding it if it's new.
 fn put_at<R: Record>(conn: &Connection, row: &R, position: i64) -> rusqlite::Result<()> {
-    let columns = row.columns();
+    let columns = row.columns(conn)?;
     let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
     let placeholders: Vec<String> = (3..names.len() + 3).map(|i| format!("?{i}")).collect();
     let updates: Vec<String> = names
@@ -444,38 +528,11 @@ fn put_at<R: Record>(conn: &Connection, row: &R, position: i64) -> rusqlite::Res
         placeholders.join(", "),
         updates.join(", "),
     );
-    let id = row.id();
-    let values = [&id as &dyn ToSql, &position]
-        .into_iter()
-        .chain(columns.iter().map(|(_, v)| *v));
+    let mut values = vec![row.id().to_sql()?, position.to_sql()?];
+    values.extend(columns.into_iter().map(|(_, v)| v));
     conn.prepare_cached(&sql)?
-        .execute(rusqlite::params_from_iter(values))?;
+        .execute(params_from_iter(&values))?;
     row.write_parts(conn)
-}
-
-/// The import ids each account has had (SPEC 17.9).
-type ImportIds = HashMap<String, BTreeSet<String>>;
-
-fn write_import_ids(conn: &Connection, old: &ImportIds, new: &ImportIds) -> rusqlite::Result<()> {
-    let pairs = |ids: &ImportIds| -> BTreeSet<(String, String)> {
-        ids.iter()
-            .flat_map(|(account, ids)| ids.iter().map(|id| (account.clone(), id.clone())))
-            .collect()
-    };
-    let (old, new) = (pairs(old), pairs(new));
-    for (account, id) in old.difference(&new) {
-        conn.prepare_cached(
-            "DELETE FROM account_import_ids WHERE account_id = ?1 AND import_id = ?2",
-        )?
-        .execute([account, id])?;
-    }
-    for (account, id) in new.difference(&old) {
-        conn.prepare_cached(
-            "INSERT INTO account_import_ids (account_id, import_id) VALUES (?1, ?2)",
-        )?
-        .execute([account, id])?;
-    }
-    Ok(())
 }
 
 /// Records the fingerprints `new` has and `old` hasn't (SPEC 19.4). A plan
@@ -486,7 +543,7 @@ fn write_fingerprints(
     new: &BTreeSet<String>,
 ) -> rusqlite::Result<()> {
     for sha256 in new.difference(old) {
-        conn.prepare_cached("INSERT INTO fingerprints (sha256) VALUES (?1)")?
+        conn.prepare_cached("INSERT INTO import_file_hash (sha256) VALUES (?1)")?
             .execute([sha256])?;
     }
     Ok(())
@@ -503,7 +560,7 @@ fn write_import_options(
     for (key, options) in old {
         if new.get(key) != Some(options) {
             conn.prepare_cached(
-                "DELETE FROM import_options \
+                "DELETE FROM import_option \
                  WHERE type = ?1 AND bank_id IS ?2 AND account_number = ?3",
             )?
             .execute(params![key.kind, key.bank_id, key.account_number])?;
@@ -512,7 +569,7 @@ fn write_import_options(
     for (key, options) in new {
         if old.get(key) != Some(options) {
             conn.prepare_cached(
-                "INSERT INTO import_options (type, bank_id, account_number, account_id, \
+                "INSERT INTO import_option (type, bank_id, account_number, account_id, \
                  swap_payee_memo, invert_amounts) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?
             .execute(params![
@@ -530,6 +587,9 @@ fn write_import_options(
 
 /// Writes the changes from `old`, the plan the file holds, to `new`. With no
 /// `old`, the file is new and holds no plan yet.
+///
+/// The import ids an account has had (SPEC 17.9) aren't written: they are the
+/// imports of its transactions, so they follow from those rows.
 pub fn write_plan(conn: &Connection, old: Option<&Plan>, new: &Plan) -> rusqlite::Result<()> {
     let info = &new.info;
     match old {
@@ -569,40 +629,91 @@ pub fn write_plan(conn: &Connection, old: Option<&Plan>, new: &Plan) -> rusqlite
         old.map_or(&Table::new(), |p| &p.assignments),
         &new.assignments,
     )?;
-    write_import_ids(
-        conn,
-        old.map_or(&ImportIds::new(), |p| &p.import_ids),
-        &new.import_ids,
-    )?;
     write_import_options(
         conn,
         old.map_or(&RememberedOptions::new(), |p| &p.import_options),
         &new.import_options,
     )?;
-    write_table(
-        conn,
-        old.map_or(&Table::new(), |p| &p.pending_imports),
-        &new.pending_imports,
-    )?;
+    // Before the pending imports, which refer to their fingerprints (SPEC 19.4).
     write_fingerprints(
         conn,
         old.map_or(&BTreeSet::new(), |p| &p.fingerprints),
         &new.fingerprints,
+    )?;
+    write_table(
+        conn,
+        old.map_or(&Table::new(), |p| &p.pending_imports),
+        &new.pending_imports,
     )
 }
 
 // ---------------------------------------------------------------------------
 // Reading
 
+/// The rows of a table, in their order, as objects. The rows of [`Record::SEEDS`]
+/// are left out.
 fn read_table<R: Record>(conn: &Connection) -> rusqlite::Result<Table<R>> {
-    conn.prepare(&format!("SELECT * FROM {} ORDER BY position", R::TABLE))?
+    conn.prepare(&format!("{} ORDER BY position", R::SELECT))?
         .query_map([], R::from_row)?
-        .map(|row| row.map(|r| (r.id().to_owned(), r)))
+        .filter_map(|row| match row {
+            Ok(r) if R::SEEDS.contains(&r.id()) => None,
+            Ok(r) => Some(Ok((r.id().to_owned(), r))),
+            Err(e) => Some(Err(e)),
+        })
         .collect()
 }
 
-/// Reads the plan a file holds, checking that it's one the server can serve.
+/// The import ids each account has had (SPEC 17.9): those of the imports of
+/// its transactions.
+type ImportIds = HashMap<String, BTreeSet<String>>;
+
+fn read_import_ids(conn: &Connection) -> rusqlite::Result<ImportIds> {
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT t.account_id, i.import_id \
+             FROM import_file_transactions AS i \
+             JOIN transactions AS t ON t.id = i.transaction_id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut ids = ImportIds::new();
+    for (account_id, import_id) in rows {
+        ids.entry(account_id).or_default().insert(import_id);
+    }
+    Ok(ids)
+}
+
+fn read_import_options(
+    conn: &Connection,
+) -> rusqlite::Result<HashMap<StatementKey, ImportOptions>> {
+    conn.prepare("SELECT * FROM import_option")?
+        .query_map([], |r| {
+            let key = StatementKey {
+                kind: r.get("type")?,
+                bank_id: r.get("bank_id")?,
+                account_number: r.get("account_number")?,
+            };
+            let options = ImportOptions {
+                account_id: r.get("account_id")?,
+                swap_payee_memo: r.get("swap_payee_memo")?,
+                invert_amounts: r.get("invert_amounts")?,
+            };
+            Ok((key, options))
+        })?
+        .collect()
+}
+
+fn read_fingerprints(conn: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    conn.prepare("SELECT sha256 FROM import_file_hash")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect()
+}
+
+/// Reads the plan a file holds, checking that it's one the server can serve
+/// (SPEC 15.7).
 pub fn read_plan(conn: &Connection) -> Result<Plan, Failure> {
+    check_foreign_keys(conn)?;
+    check_seed_rows(conn)?;
     let mut plan_rows = conn.prepare("SELECT id, name, currency_code, created_at FROM plan")?;
     let plan_rows: Vec<(PlanInfo, i64)> = plan_rows
         .query_map([], |r| {
@@ -619,37 +730,7 @@ pub fn read_plan(conn: &Connection) -> Result<Plan, Failure> {
     let [(info, created_at)] =
         <[_; 1]>::try_from(plan_rows).map_err(|_| "the plan table must have one row")?;
 
-    let mut import_ids = ImportIds::new();
-    let mut ids = conn.prepare("SELECT account_id, import_id FROM account_import_ids")?;
-    for row in ids.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
-        let (account_id, import_id): (String, String) = row?;
-        import_ids.entry(account_id).or_default().insert(import_id);
-    }
-
-    let mut options = conn.prepare("SELECT * FROM import_options")?;
-    let import_options = options
-        .query_map([], |r| {
-            let key = StatementKey {
-                kind: r.get("type")?,
-                bank_id: r.get("bank_id")?,
-                account_number: r.get("account_number")?,
-            };
-            let options = ImportOptions {
-                account_id: r.get("account_id")?,
-                swap_payee_memo: r.get("swap_payee_memo")?,
-                invert_amounts: r.get("invert_amounts")?,
-            };
-            Ok((key, options))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-
-    let mut fingerprints = BTreeSet::new();
-    let mut known = conn.prepare("SELECT sha256 FROM fingerprints")?;
-    for sha256 in known.query_map([], |r| r.get::<_, String>(0))? {
-        fingerprints.insert(sha256?);
-    }
-
-    let plan = Plan {
+    let mut plan = Plan {
         info,
         created_at,
         accounts: read_table(conn)?,
@@ -658,20 +739,56 @@ pub fn read_plan(conn: &Connection) -> Result<Plan, Failure> {
         categories: read_categories(conn)?,
         transactions: read_transactions(conn)?,
         assignments: read_table(conn)?,
-        import_ids,
-        import_options,
+        import_ids: read_import_ids(conn)?,
+        import_options: read_import_options(conn)?,
         pending_imports: read_table(conn)?,
-        fingerprints,
+        fingerprints: read_fingerprints(conn)?,
     };
-    check_links(&plan)?;
+    check_links(&mut plan)?;
     Ok(plan)
+}
+
+/// Every link between rows holds (SPEC 15.7). `SQLite` checks each one; this
+/// catches a file edited with foreign keys off, as the `sqlite3` tool leaves
+/// them.
+fn check_foreign_keys(conn: &Connection) -> Result<(), Failure> {
+    let broken = conn
+        .query_row("PRAGMA foreign_key_check", [], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?;
+    match broken {
+        None => Ok(()),
+        Some((table, row, parent)) => {
+            Err(format!("row {row} of {table} refers to a row of {parent} that isn't there").into())
+        }
+    }
+}
+
+/// The rows of Inflow: Ready to Assign (SPEC 7.7), which the categories of
+/// transactions refer to. A file without them can't be used (SPEC 15.7).
+fn check_seed_rows(conn: &Connection) -> Result<(), Failure> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM category_group WHERE id = ?1) \
+         AND EXISTS (SELECT 1 FROM category WHERE id = ?2 AND group_id = ?1)",
+        params![INFLOW_GROUP, READY_TO_ASSIGN],
+        |r| r.get(0),
+    )?;
+    if !present {
+        return Err("the Inflow: Ready to Assign rows are missing".into());
+    }
+    Ok(())
 }
 
 /// The categories with their targets.
 fn read_categories(conn: &Connection) -> Result<Table<Category>, Failure> {
     let mut categories: Table<Category> = read_table(conn)?;
     let mut targets =
-        conn.prepare("SELECT * FROM category_targets ORDER BY category_id, position")?;
+        conn.prepare("SELECT * FROM category_target ORDER BY category_id, position")?;
     let targets = targets.query_map([], |r| {
         let target = Target {
             goal: Goal {
@@ -698,7 +815,7 @@ fn read_categories(conn: &Connection) -> Result<Table<Category>, Failure> {
 fn read_transactions(conn: &Connection) -> Result<Table<Transaction>, Failure> {
     let mut transactions: Table<Transaction> = read_table(conn)?;
     let mut subtransactions =
-        conn.prepare("SELECT * FROM subtransactions ORDER BY transaction_id, position")?;
+        conn.prepare("SELECT * FROM subtransaction ORDER BY transaction_id, position")?;
     let subtransactions = subtransactions.query_map([], |r| {
         let s = Subtransaction {
             amount: r.get("amount")?,
@@ -715,7 +832,7 @@ fn read_transactions(conn: &Connection) -> Result<Table<Transaction>, Failure> {
         t.subtransactions.push(s);
     }
 
-    let mut imports = conn.prepare("SELECT * FROM transaction_imports")?;
+    let mut imports = conn.prepare("SELECT * FROM import_file_transactions")?;
     let imports = imports.query_map([], |r| {
         let import = Import {
             data: BankData {
@@ -739,18 +856,18 @@ fn read_transactions(conn: &Connection) -> Result<Table<Transaction>, Failure> {
     Ok(transactions)
 }
 
-/// Checks the links between a plan's objects that the server relies on, so
-/// that a file edited by hand is skipped (SPEC 15.7) rather than served with
-/// links that lead nowhere.
-fn check_links(plan: &Plan) -> Result<(), String> {
+/// Checks the links between a plan's objects that `SQLite`'s foreign keys
+/// can't express, so that a file edited by hand is skipped (SPEC 15.7) rather
+/// than served with links that lead nowhere. Links that keys do express
+/// are checked by [`check_foreign_keys`]. The pending imports' transaction
+/// counts, which the files give, are filled in on the way.
+fn check_links(plan: &mut Plan) -> Result<(), String> {
     check_groups(plan)?;
     check_accounts(plan)?;
-    check_payees(plan)?;
     check_categories(plan)?;
     check_targets(plan)?;
-    check_transactions(plan)?;
     check_assignments(plan)?;
-    check_imports(plan)?;
+    check_transactions(plan)?;
     check_pending_imports(plan)
 }
 
@@ -771,43 +888,14 @@ fn check_groups(plan: &Plan) -> Result<(), String> {
     )
 }
 
+/// Only credit accounts have a payment category, and each has one (SPEC 5.5).
 fn check_accounts(plan: &Plan) -> Result<(), String> {
-    for a in plan.accounts.values() {
-        let payee = plan.payees.get(&a.transfer_payee_id);
-        ensure(
-            payee.is_some_and(|p| p.transfer_account_id.as_ref() == Some(&a.id)),
-            "an account's transfer payee is missing",
-        )?;
-        let payment = a
-            .payment_category_id
-            .as_ref()
-            .map(|id| plan.categories.get(id));
-        ensure(
-            match payment {
-                Some(c) => {
-                    a.kind.is_credit()
-                        && c.is_some_and(|c| c.payment_account_id.as_ref() == Some(&a.id))
-                }
-                None => !a.kind.is_credit(),
-            },
-            "a credit account's payment category is missing",
-        )?;
-    }
-    Ok(())
-}
-
-fn check_payees(plan: &Plan) -> Result<(), String> {
-    for p in plan.payees.values() {
-        let account = p
-            .transfer_account_id
-            .as_ref()
-            .map(|id| plan.accounts.get(id));
-        ensure(
-            account.is_none_or(|a| a.is_some_and(|a| a.transfer_payee_id == p.id)),
-            "a transfer payee's account is missing",
-        )?;
-    }
-    Ok(())
+    ensure(
+        plan.accounts
+            .values()
+            .all(|a| a.kind.is_credit() == a.payment_category_id.is_some()),
+        "a payment category belongs to a credit account, and each credit account has one",
+    )
 }
 
 fn check_categories(plan: &Plan) -> Result<(), String> {
@@ -819,15 +907,6 @@ fn check_categories(plan: &Plan) -> Result<(), String> {
         ensure(
             group.internal == c.payment_account_id.is_some(),
             "Credit Card Payments must hold the payment categories, and only them",
-        )?;
-        let account = c
-            .payment_account_id
-            .as_ref()
-            .map(|id| plan.accounts.get(id));
-        ensure(
-            account
-                .is_none_or(|a| a.is_some_and(|a| a.payment_category_id.as_ref() == Some(&c.id))),
-            "a payment category's account is missing",
         )?;
     }
     Ok(())
@@ -861,99 +940,57 @@ fn check_targets(plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
+/// Each assignment is to one of the plan's categories, and not Ready to Assign,
+/// which no assignment is made to.
 fn check_assignments(plan: &Plan) -> Result<(), String> {
-    for a in plan.assignments.values() {
-        ensure(
-            plan.categories.contains_key(&a.category_id),
-            "an assignment's category is missing",
-        )?;
-        ensure(
-            calendar::is_date(&a.date),
-            "an assignment's date isn't a date",
-        )?;
-    }
-    Ok(())
+    ensure(
+        plan.assignments
+            .values()
+            .all(|a| plan.categories.contains_key(&a.category_id)),
+        "an assignment's category is missing",
+    )
 }
 
+/// Each transfer's halves name each other, and its payee is the transfer payee
+/// of the other half's account (SPEC 9.1). A split's parts add up to its
+/// amount (SPEC 10.1).
 fn check_transactions(plan: &Plan) -> Result<(), String> {
-    let category_exists = |id: &str| id == READY_TO_ASSIGN || plan.categories.contains_key(id);
     for t in plan.transactions.values() {
         ensure(
-            plan.accounts.contains_key(&t.account_id),
-            "a transaction's account is missing",
+            t.subtransactions.is_empty()
+                || t.subtransactions.iter().map(|s| s.amount).sum::<i64>() == t.amount,
+            "a split's parts don't add up to its amount",
+        )?;
+        let Some(other_id) = &t.transfer_transaction_id else {
+            continue;
+        };
+        let other = plan
+            .transactions
+            .get(other_id)
+            .ok_or("a transfer's other half is missing")?;
+        ensure(
+            other.transfer_transaction_id.as_ref() == Some(&t.id),
+            "a transfer's halves don't name each other",
         )?;
         ensure(
-            calendar::is_date(&t.date),
-            "a transaction's date isn't a date",
-        )?;
-        ensure(
-            t.payee_id
-                .as_ref()
-                .is_none_or(|id| plan.payees.contains_key(id)),
-            "a transaction's payee is missing",
-        )?;
-        ensure(
-            t.category_id.as_deref().is_none_or(category_exists),
-            "a transaction's category is missing",
-        )?;
-        ensure(
-            t.subtransactions
-                .iter()
-                .all(|s| category_exists(&s.category_id)),
-            "a subtransaction's category is missing",
-        )?;
-        let other = t
-            .transfer_transaction_id
-            .as_ref()
-            .map(|id| plan.transactions.get(id));
-        ensure(
-            match other {
-                Some(o) => o.is_some_and(|o| {
-                    o.transfer_transaction_id.as_ref() == Some(&t.id)
-                        && t.transfer_account_id.as_ref() == Some(&o.account_id)
-                }),
-                None => t.transfer_account_id.is_none(),
-            },
-            "a transfer's other half is missing",
+            plan.accounts
+                .get(&other.account_id)
+                .is_some_and(|a| t.payee_id.as_ref() == Some(&a.transfer_payee_id)),
+            "a transfer's payee isn't the other half's account's transfer payee",
         )?;
     }
     Ok(())
 }
 
-/// Each pending import names one of the plan's accounts, or none (SPEC 19.1,
-/// 19.5), and holds a file that was OFX when it was added (SPEC 19.1).
-fn check_pending_imports(plan: &Plan) -> Result<(), String> {
-    for pending in plan.pending_imports.values() {
-        ensure(
-            pending
-                .account_id
-                .as_ref()
-                .is_none_or(|id| plan.accounts.contains_key(id)),
-            "a pending import's account is missing",
-        )?;
-        ensure(
-            crate::ofx::read(&pending.file).is_ok(),
-            "a pending import's file isn't OFX",
-        )?;
+/// Each pending import holds an OFX file (SPEC 19.1). Its transaction count
+/// is what the file's statements hold (SPEC 19.1), which is set here.
+fn check_pending_imports(plan: &mut Plan) -> Result<(), String> {
+    for pending in plan.pending_imports.values_mut() {
+        let statements = ofx::read(&pending.file)
+            .map_err(|e| format!("a pending import's file isn't OFX: {e}"))?;
+        pending.transaction_count = ofx::transaction_count(&statements);
     }
     Ok(())
-}
-
-fn check_imports(plan: &Plan) -> Result<(), String> {
-    ensure(
-        plan.transactions
-            .values()
-            .filter_map(|t| t.import.as_ref())
-            .all(|i| calendar::is_date(&i.data.date)),
-        "an import's date isn't a date",
-    )?;
-    ensure(
-        plan.import_ids
-            .keys()
-            .chain(plan.import_options.values().map(|o| &o.account_id))
-            .all(|id| plan.accounts.contains_key(id)),
-        "an import's account is missing",
-    )
 }
 
 #[cfg(test)]
@@ -961,6 +998,7 @@ mod tests {
     use std::fmt::Debug;
 
     use super::*;
+    use crate::import::fingerprint;
     use crate::model::new_id;
 
     fn assert_rows<T: PartialEq + Debug>(read: &Table<T>, written: &Table<T>) {
@@ -969,6 +1007,15 @@ mod tests {
             read.iter().collect::<Vec<_>>(),
             written.iter().collect::<Vec<_>>()
         );
+    }
+
+    /// Saves `new` over `old` in one transaction with foreign keys on, as the
+    /// server does (SPEC 15.10).
+    fn save(conn: &mut Connection, old: Option<&Plan>, new: &Plan) {
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let tx = conn.transaction().unwrap();
+        write_plan(&tx, old, new).unwrap();
+        tx.commit().unwrap();
     }
 
     /// Reads the plan back and checks it's the one written, in every order.
@@ -986,6 +1033,8 @@ mod tests {
         assert_rows(&read.assignments, &written.assignments);
         assert_eq!(read.import_ids, written.import_ids);
         assert_eq!(read.import_options, written.import_options);
+        assert_eq!(read.fingerprints, written.fingerprints);
+        assert_rows(&read.pending_imports, &written.pending_imports);
     }
 
     fn add_category(plan: &mut Plan, group_id: &str, name: &str) -> String {
@@ -1086,7 +1135,7 @@ mod tests {
         plan.categories[&b].set_target(target(oct, Some(31)));
         plan.categories[&b].set_target(target(dec, None));
         plan.categories[&c].set_target(target(nov, None));
-        write_plan(&conn, None, &plan).unwrap();
+        save(&mut conn, None, &plan);
         assert_holds(&conn, &plan);
 
         let old = plan.clone();
@@ -1112,7 +1161,7 @@ mod tests {
         plan.assign(&a, oct, 0, "2026-10-03");
         plan.assign(&d, nov, -2, "2026-10-03");
         plan.categories[&b].end_targets_at(nov);
-        write_plan(&conn, Some(&old), &plan).unwrap();
+        save(&mut conn, Some(&old), &plan);
         assert_holds(&conn, &plan);
         assert_eq!(plan.assigned()[d.as_str()][&oct], 3);
         assert_eq!(plan.categories[&b].targets.len(), 1);
@@ -1123,7 +1172,265 @@ mod tests {
         category.group_id = bills;
         plan.categories.insert(a, category);
         plan.payees.shift_remove(&unused);
-        write_plan(&conn, Some(&old), &plan).unwrap();
+        save(&mut conn, Some(&old), &plan);
         assert_holds(&conn, &plan);
+    }
+
+    const OFX: &str = "OFXHEADER:100\r\nDATA:OFXSGML\r\nVERSION:102\r\nENCODING:USASCII\r\n\
+        CHARSET:1252\r\n\r\n<OFX><BANKMSGSRSV1><STMTTRNRS><TRNUID>1<STMTRS><CURDEF>USD\
+        <BANKACCTFROM><BANKID>1<ACCTID>2<ACCTTYPE>CHECKING</BANKACCTFROM><BANKTRANLIST>\
+        <STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261005<TRNAMT>-120.00<FITID>202610050001\
+        <NAME>CORNER SHOP #42</STMTTRN></BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>";
+
+    fn schema_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Each table's columns and each index, as `SQLite` reads them.
+    fn layout(conn: &Connection) -> Vec<String> {
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut lines = Vec::new();
+        for table in &tables {
+            let mut columns = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let rows = columns
+                .query_map([], |r| {
+                    Ok(format!(
+                        "{table}.{}: {} notnull={} default={:?} pk={}",
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?
+                    ))
+                })
+                .unwrap();
+            lines.extend(rows.map(Result::unwrap));
+        }
+        let mut indexes = conn
+            .prepare("SELECT name, tbl_name FROM sqlite_schema WHERE type = 'index' ORDER BY name")
+            .unwrap();
+        let indexes = indexes
+            .query_map([], |r| {
+                Ok(format!(
+                    "index {} on {}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                ))
+            })
+            .unwrap();
+        lines.extend(indexes.map(Result::unwrap));
+        lines
+    }
+
+    /// Going down to version 4 leaves the layout migrations 1 to 4 make, as
+    /// SPEC 15.9 needs (going back up restores the rest).
+    #[test]
+    fn down_to_4_is_the_layout_of_4() {
+        let mut fresh = Connection::open_in_memory().unwrap();
+        super::super::migrations()
+            .to_version(&mut fresh, 4)
+            .unwrap();
+        let mut down = Connection::open_in_memory().unwrap();
+        super::super::migrations().to_latest(&mut down).unwrap();
+        super::super::migrations().to_version(&mut down, 4).unwrap();
+        assert_eq!(schema_version(&down), 4);
+        assert_eq!(layout(&down), layout(&fresh));
+    }
+
+    /// A plan with an account of each kind of object: transfers, a split, an
+    /// imported transaction, targets, assignments, a pending import and import
+    /// options.
+    fn plan_of_every_kind() -> Plan {
+        let mut plan = Plan::new("Household".into(), "USD".into(), 42);
+        let checking = plan.create_account(
+            "Checking".into(),
+            AccountType::Checking,
+            None,
+            Some((1_000_000, "2026-10-01".into())),
+        );
+        let savings = plan.create_account(
+            "Savings".into(),
+            AccountType::Savings,
+            Some("rainy".into()),
+            None,
+        );
+        let visa = plan.create_account("Visa".into(), AccountType::CreditCard, None, None);
+        let bills = add_group(&mut plan, "Bills");
+        let food = add_category(&mut plan, &bills, "Food");
+        let rent = add_category(&mut plan, &bills, "Rent");
+        let october: Month = "2026-10".parse().unwrap();
+        plan.assign(&food, october, 50_000, "2026-10-02");
+        plan.categories[&rent].set_target(Target {
+            goal: Goal {
+                kind: TargetType::SetAside,
+                amount: 900_000,
+                by_date: Some(1),
+            },
+            start_month: october,
+            end_month: None,
+        });
+
+        // A transfer: each half names the other, and pays the other's transfer payee.
+        let (out, into) = (new_id(), new_id());
+        let savings_payee = plan.accounts[&savings].transfer_payee_id.clone();
+        let checking_payee = plan.accounts[&checking].transfer_payee_id.clone();
+        plan.transactions.insert(
+            out.clone(),
+            Transaction {
+                id: out.clone(),
+                account_id: checking.clone(),
+                date: "2026-10-03".into(),
+                amount: -200_000,
+                payee_id: Some(savings_payee),
+                memo: Some("to savings".into()),
+                cleared: Cleared::Cleared,
+                approved: true,
+                flag_color: Some(FlagColor::Red),
+                transfer_account_id: Some(savings.clone()),
+                transfer_transaction_id: Some(into.clone()),
+                ..Default::default()
+            },
+        );
+        plan.transactions.insert(
+            into.clone(),
+            Transaction {
+                id: into.clone(),
+                account_id: savings.clone(),
+                date: "2026-10-03".into(),
+                amount: 200_000,
+                payee_id: Some(checking_payee),
+                transfer_account_id: Some(checking.clone()),
+                transfer_transaction_id: Some(out),
+                ..Default::default()
+            },
+        );
+
+        add_split_and_imports(plan, &checking, &food, &rent, &visa)
+    }
+
+    /// A split, an imported transaction matched to a bank transaction, a
+    /// pending import and import options, in `checking` and `visa`.
+    fn add_split_and_imports(
+        mut plan: Plan,
+        checking: &str,
+        food: &str,
+        rent: &str,
+        visa: &str,
+    ) -> Plan {
+        add_transaction(
+            &mut plan,
+            checking,
+            vec![
+                Subtransaction {
+                    amount: -10_000,
+                    category_id: food.to_owned(),
+                    memo: Some("x".into()),
+                },
+                Subtransaction {
+                    amount: -5_000,
+                    category_id: rent.to_owned(),
+                    memo: None,
+                },
+            ],
+        );
+        let matched = add_transaction(&mut plan, checking, vec![]);
+        let matched_data = BankData {
+            id: "202610050001".into(),
+            date: "2026-10-05".into(),
+            amount: -120_000,
+            payee_name: Some("CORNER SHOP #42".into()),
+            memo: Some("POS".into()),
+        };
+        let edited = plan.transactions.get_mut(&matched).unwrap();
+        edited.amount = -120_000;
+        edited.import = Some(Import {
+            data: matched_data,
+            matched: true,
+        });
+        plan.import_ids
+            .entry(checking.to_owned())
+            .or_default()
+            .insert("202610050001".into());
+
+        let file = OFX.as_bytes();
+        plan.add_pending_import(PendingImport {
+            id: new_id(),
+            file_name: "bank.ofx".into(),
+            account_id: Some(checking.to_owned()),
+            received: "2026-10-06".into(),
+            sha256: fingerprint(file),
+            transaction_count: 1,
+            file: file.to_vec(),
+        });
+        plan.import_options.insert(
+            StatementKey {
+                kind: StatementType::Bank,
+                bank_id: Some("1".into()),
+                account_number: "2".into(),
+            },
+            ImportOptions {
+                account_id: checking.to_owned(),
+                swap_payee_memo: false,
+                invert_amounts: true,
+            },
+        );
+        plan.import_options.insert(
+            StatementKey {
+                kind: StatementType::CreditCard,
+                bank_id: None,
+                account_number: "9".into(),
+            },
+            ImportOptions {
+                account_id: visa.to_owned(),
+                swap_payee_memo: true,
+                invert_amounts: false,
+            },
+        );
+        plan
+    }
+
+    /// A plan with every kind of object keeps all of it going down to version
+    /// 4 and back up, in either order (SPEC 15.13).
+    #[test]
+    fn version_4_and_back_keep_every_object() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::migrations().to_latest(&mut conn).unwrap();
+        let plan = plan_of_every_kind();
+        save(&mut conn, None, &plan);
+        assert_holds(&conn, &plan);
+
+        for _ in 0..2 {
+            super::super::migrations().to_version(&mut conn, 4).unwrap();
+            assert_eq!(schema_version(&conn), 4);
+            super::super::migrations().to_latest(&mut conn).unwrap();
+            assert_eq!(schema_version(&conn), 5);
+            assert_holds(&conn, &plan);
+        }
+    }
+
+    /// A link broken by an edit made with foreign keys off is caught on
+    /// reading, which names the row that refers to nothing (SPEC 15.7).
+    #[test]
+    fn a_broken_link_is_caught_when_read() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::migrations().to_latest(&mut conn).unwrap();
+        let mut plan = Plan::new("Household".into(), "USD".into(), 42);
+        let checking = plan.create_account("Checking".into(), AccountType::Checking, None, None);
+        save(&mut conn, None, &plan);
+        // An edit made with foreign keys off, as the `sqlite3` tool makes it.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute("DELETE FROM account WHERE id = ?1", [&checking])
+            .unwrap();
+        let err = read_plan(&conn).unwrap_err().to_string();
+        assert!(err.contains("refers to a row of"), "{err}");
     }
 }

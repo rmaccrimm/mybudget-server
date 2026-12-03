@@ -66,6 +66,13 @@ pub fn read(file: &[u8]) -> Result<Vec<Statement>, String> {
     statements(&parse(&decode(file)?)?)
 }
 
+/// The `STMTTRN`s in all a file's statements (SPEC 19.1).
+pub fn transaction_count(statements: &[Statement]) -> i64 {
+    let count: usize = statements.iter().map(|s| s.transactions.len()).sum();
+    i64::try_from(count)
+        .expect("a file of at most 16 MiB has fewer transactions than an i64 counts")
+}
+
 // ---------------------------------------------------------------------------
 // Headers and encodings (SPEC 17.2)
 

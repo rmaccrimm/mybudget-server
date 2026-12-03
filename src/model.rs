@@ -15,6 +15,9 @@ use crate::import::{ImportOptions, StatementKey};
 /// The category id of Inflow: Ready to Assign (SPEC 7.7). Generated ids
 /// always contain a `-`, so none equals it.
 pub const READY_TO_ASSIGN: &str = "ready_to_assign";
+/// The group Ready to Assign is in, Inflow, which no group lists (SPEC 7.7).
+/// Generated ids always contain a `-`, so none equals it.
+pub const INFLOW_GROUP: &str = "inflow";
 /// The payee of starting balance transactions (SPEC 5.3).
 pub const STARTING_BALANCE_PAYEE: &str = "Starting Balance";
 /// The payee of reconciliation adjustments (SPEC 14.2).

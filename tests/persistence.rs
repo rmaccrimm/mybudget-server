@@ -12,7 +12,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 /// The schema version the server writes (SPEC 15.8, 18.8).
-const LATEST: i64 = 4;
+const LATEST: i64 = 5;
 
 fn data_dir() -> TempDir {
     tempfile::tempdir().unwrap()
@@ -516,7 +516,7 @@ fn a_copy_skipped_for_another_reason_hides_nothing() {
             change_in_wal(copy, &format!("PRAGMA user_version = {}", LATEST + 1));
         }),
         ("broken past its plan row", |copy| {
-            change_in_wal(copy, "DROP TABLE payees");
+            change_in_wal(copy, "DROP TABLE payee");
         }),
         ("truncated", |copy| {
             let bytes = fs::read(copy).unwrap();

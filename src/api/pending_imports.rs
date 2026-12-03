@@ -14,7 +14,7 @@ use crate::error::ApiError;
 use crate::fields::{self, Body};
 use crate::json::Json as JsonValue;
 use crate::model::{ById, PendingImport, new_id};
-use crate::ofx::Statement;
+use crate::ofx;
 
 /// Longest file name, in Unicode scalar values (SPEC 19.1).
 const MAX_FILE_NAME: usize = 255;
@@ -61,7 +61,7 @@ pub async fn create(
         file_name,
         account_id,
         received: state.today().to_owned(),
-        transaction_count: transaction_count(&file.statements),
+        transaction_count: ofx::transaction_count(&file.statements),
         sha256: file.sha256,
         file: file.bytes,
     };
@@ -102,11 +102,4 @@ fn file_name(field: &str, v: &JsonValue) -> Result<String, ApiError> {
     Err(ApiError::bad_request(format!(
         "{field} must have 1 to {MAX_FILE_NAME} characters"
     )))
-}
-
-/// The `STMTTRN`s in all a file's statements (SPEC 19.1).
-fn transaction_count(statements: &[Statement]) -> i64 {
-    let count: usize = statements.iter().map(|s| s.transactions.len()).sum();
-    i64::try_from(count)
-        .expect("a file of at most 16 MiB has fewer transactions than an i64 counts")
 }
