@@ -13,12 +13,12 @@
 -- Payments, and category 1 is Ready to Assign. Ids of other groups start at 3,
 -- and of other categories at 2.
 --
--- Up numbers the rest of each kind in the order a version 5 file lists them:
--- by `position`. For accounts, payees, transactions, assignments and pending
--- imports, that's the order they were made in. Groups and categories also keep
--- their `position`, which is their list order (SPEC 7.9, 7.10). A version 5
--- file doesn't record when a group or category was made, so those are numbered
--- in list order, which is the same for a group or category never moved.
+-- Up numbers the rest of each kind in the order it was made in, which is the
+-- `position` order for accounts, payees, transactions, assignments and pending
+-- imports. A version 5 file doesn't record when a group or category was made,
+-- so those are numbered in the order SPEC 7.1 lists them: groups by
+-- `position`, and each group's categories by `position` within it. Groups and
+-- categories keep their `position`, which is their list order (SPEC 7.9, 7.10).
 --
 -- A file migrated down from version 6 (down.sql) has its numbers as decimal
 -- digits. Up keeps them, if every id of a kind is written as the API writes
@@ -275,19 +275,23 @@ FROM category_group_v5
 WHERE internal = 0;
 
 -- Ready to Assign is 1, and the other categories start at 2.
+-- Categories are numbered in 7.1's order: the internal groups first, then the
+-- other groups by position, and each group's categories by position within
+-- it. Ready to Assign is set aside, as 1.
 CREATE TEMP TABLE map_category (old TEXT NOT NULL PRIMARY KEY, new INTEGER NOT NULL UNIQUE);
 INSERT INTO map_category (old, new)
 SELECT id, 1 FROM category_v5 WHERE id = 'ready_to_assign'
 UNION ALL
-SELECT id,
+SELECT c.id,
        CASE WHEN NOT EXISTS (SELECT 1 FROM category_v5
                              WHERE id <> 'ready_to_assign'
                                AND NOT (CAST(CAST(id AS INTEGER) AS TEXT) = id
                                         AND CAST(id AS INTEGER) >= 2))
-            THEN CAST(id AS INTEGER)
-            ELSE ROW_NUMBER() OVER (ORDER BY position) + 1 END
-FROM category_v5
-WHERE id <> 'ready_to_assign';
+            THEN CAST(c.id AS INTEGER)
+            ELSE ROW_NUMBER() OVER (ORDER BY g.internal DESC, g.position, c.position) + 1 END
+FROM category_v5 AS c
+JOIN category_group_v5 AS g ON g.id = c.group_id
+WHERE c.id <> 'ready_to_assign';
 
 CREATE TEMP TABLE map_transaction (old TEXT NOT NULL PRIMARY KEY, new INTEGER NOT NULL UNIQUE);
 INSERT INTO map_transaction (old, new)
@@ -299,9 +303,16 @@ SELECT id,
             ELSE ROW_NUMBER() OVER (ORDER BY position) END
 FROM transactions_v5;
 
+-- Assignments keep their numbers as the others do, so a file that lost a
+-- category, and the assignments it had, keeps the rest of its numbers.
 CREATE TEMP TABLE map_assignment (old TEXT NOT NULL PRIMARY KEY, new INTEGER NOT NULL UNIQUE);
 INSERT INTO map_assignment (old, new)
-SELECT id, ROW_NUMBER() OVER (ORDER BY position)
+SELECT id,
+       CASE WHEN NOT EXISTS (SELECT 1 FROM assignment_history_v5
+                             WHERE NOT (CAST(CAST(id AS INTEGER) AS TEXT) = id
+                                        AND CAST(id AS INTEGER) >= 1))
+            THEN CAST(id AS INTEGER)
+            ELSE ROW_NUMBER() OVER (ORDER BY position) END
 FROM assignment_history_v5;
 
 CREATE TEMP TABLE map_pending (old TEXT NOT NULL PRIMARY KEY, new INTEGER NOT NULL UNIQUE);

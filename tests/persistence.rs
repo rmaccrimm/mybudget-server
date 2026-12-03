@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 use common::*;
 use rusqlite::Connection;
+use rusqlite::types::Value as Cell;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -1015,4 +1016,150 @@ fn migrate_to_its_own_version_works_in_a_read_only_directory() {
     );
     assert_eq!(fs::read(&file).unwrap(), bytes);
     assert_eq!(files(&data), ["Household.sqlite"]);
+}
+
+/// Every row of every table in a plan file, with each column's value, sorted.
+/// Two files holding the same data have the same rows, ids included.
+fn rows(file: &Path) -> Vec<String> {
+    let conn = Connection::open(file).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut all = Vec::new();
+    for table in tables {
+        let mut query = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = query.column_count();
+        let found = query
+            .query_map([], |row| {
+                let cells = (0..columns)
+                    .map(|i| Ok(format!("{:?}", row.get::<_, Cell>(i)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(format!("{table}: {}", cells.join(" | ")))
+            })
+            .unwrap();
+        all.extend(found.map(Result::unwrap));
+    }
+    all.sort();
+    all
+}
+
+/// The id of the plan's group called `name`.
+fn group_id(s: &Server, plan: &str, name: &str) -> String {
+    let groups = expect(get(s, &format!("/plans/{plan}/categories")), 200);
+    groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == name)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// SPEC 15.14: going down to an older version and back up gives every object
+/// the id it had, whichever older version the trip goes down to.
+#[test]
+fn ids_survive_a_trip_below_version_6() {
+    let dir = data_dir();
+    let s = start_on(dir.path());
+    let plan = new_plan(&s);
+    fill(&s, &plan);
+    // Assigned, then deleted with no reassignment, between two other
+    // assignments: the ids of assignments are left with a gap (SPEC 13.3).
+    let everyday = group_id(&s, &plan, "Everyday");
+    let new_category = |name: &str| {
+        id(&expect(
+            post(
+                &s,
+                &format!("/plans/{plan}/categories"),
+                &format!(r#"{{"group_id": "{everyday}", "name": "{name}"}}"#),
+            ),
+            201,
+        ))
+    };
+    let assign = |category: &str| {
+        expect(
+            patch(
+                &s,
+                &format!("/plans/{plan}/months/2026-10/categories/{category}"),
+                r#"{"assigned": 700}"#,
+            ),
+            200,
+        );
+    };
+    let spare = new_category("Spare");
+    assign(&spare);
+    assign(&new_category("Other"));
+    assert_eq!(
+        delete(&s, &format!("/plans/{plan}/categories/{spare}")).status,
+        204
+    );
+    drop(s);
+    let file = dir.path().join("Household.sqlite");
+    let before = rows(&file);
+    for version in ["5", "4"] {
+        assert!(migrate(&file, version).status.success(), "{version}");
+        assert!(migrate(&file, &LATEST.to_string()).status.success());
+        assert_eq!(rows(&file), before, "after a trip down to {version}");
+    }
+}
+
+/// SPEC 15.14: a file's first upgrade numbers its categories in the order
+/// 7.1 lists them, group by group, not in the order they were made.
+#[test]
+fn a_first_upgrade_numbers_categories_in_list_order() {
+    let dir = data_dir();
+    let s = start_on(dir.path());
+    let plan = new_plan(&s);
+    fill(&s, &plan);
+    // Made last, in Bills: listed before Everyday's categories, though made
+    // after them.
+    let bills = group_id(&s, &plan, "Bills");
+    expect(
+        post(
+            &s,
+            &format!("/plans/{plan}/categories"),
+            &format!(r#"{{"group_id": "{bills}", "name": "Late"}}"#),
+        ),
+        201,
+    );
+    drop(s);
+    let file = dir.path().join("Household.sqlite");
+    assert!(migrate(&file, "5").status.success());
+    // A version 5 file's ids are not whole numbers, so the first upgrade
+    // numbers every category again.
+    let conn = Connection::open(&file).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    let rent: String = conn
+        .query_row("SELECT id FROM category WHERE name = 'Rent'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    for sql in [
+        "UPDATE category SET id = 'rent' WHERE id = ?1",
+        "UPDATE transactions SET category_id = 'rent' WHERE category_id = ?1",
+        "UPDATE subtransaction SET category_id = 'rent' WHERE category_id = ?1",
+        "UPDATE category_target SET category_id = 'rent' WHERE category_id = ?1",
+        "UPDATE assignment_history SET category_id = 'rent' WHERE category_id = ?1",
+    ] {
+        conn.execute(sql, [&rent]).unwrap();
+    }
+    drop(conn);
+    assert!(migrate(&file, &LATEST.to_string()).status.success());
+    let s = start_on(dir.path());
+    let groups = expect(get(&s, &format!("/plans/{plan}/categories")), 200);
+    let ids: Vec<i64> = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["categories"].as_array().unwrap())
+        .map(|c| c["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 5, "{ids:?}");
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
 }
