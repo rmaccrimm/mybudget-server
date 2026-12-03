@@ -12,7 +12,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 /// The schema version the server writes (SPEC 15.8, 18.8).
-const LATEST: i64 = 5;
+const LATEST: i64 = 6;
 
 fn data_dir() -> TempDir {
     tempfile::tempdir().unwrap()

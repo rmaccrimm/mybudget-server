@@ -9,14 +9,16 @@ use axum::{
 };
 
 use crate::AppState;
+use crate::api::path_id;
 use crate::error::ApiError;
 use crate::fields::{self, Body};
-use crate::model::{ById, Payee, Plan, new_id};
+use crate::ids::PayeeId;
+use crate::model::{ById, Payee, Plan};
 
 /// Payees that aren't transfer payees have unique names (SPEC 6.2).
-fn check_name_free(plan: &Plan, name: &str, except: Option<&str>) -> Result<(), ApiError> {
+fn check_name_free(plan: &Plan, name: &str, except: Option<PayeeId>) -> Result<(), ApiError> {
     match plan.find_payee_by_name(name) {
-        Some(p) if Some(p.id.as_str()) != except => {
+        Some(p) if Some(p.id) != except => {
             Err(ApiError::conflict("a payee with that name already exists"))
         }
         _ => Ok(()),
@@ -37,7 +39,8 @@ pub async fn get(
     Path((plan_id, payee_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let store = state.store();
-    Ok(Json(store.plan(&plan_id)?.payees.by_id(&payee_id)?.clone()))
+    let payee_id: PayeeId = path_id(&payee_id)?;
+    Ok(Json(store.plan(&plan_id)?.payees.by_id(payee_id)?.clone()))
 }
 
 pub async fn create(
@@ -50,13 +53,15 @@ pub async fn create(
     let body = Body::parse(&body)?;
     let name = body.required("name", fields::payee_name)?;
     check_name_free(plan, &name, None)?;
-    let payee = Payee {
-        id: new_id(),
-        name,
-        transfer_account_id: None,
-    };
-    store.change_plan(&plan_id, |plan| {
-        plan.payees.insert(payee.id.clone(), payee.clone())
+    let payee = store.change_plan(&plan_id, |plan| {
+        let id: PayeeId = plan.next_id();
+        let payee = Payee {
+            id,
+            name,
+            transfer_account_id: None,
+        };
+        plan.payees.insert(id, payee.clone());
+        payee
     })?;
     Ok((StatusCode::CREATED, Json(payee)))
 }
@@ -68,7 +73,8 @@ pub async fn update(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
     let plan = store.plan(&plan_id)?;
-    let mut payee = plan.payees.by_id(&payee_id)?.clone();
+    let payee_id: PayeeId = path_id(&payee_id)?;
+    let mut payee = plan.payees.by_id(payee_id)?.clone();
     let body = Body::parse(&body)?;
     if let Some(name) = body.optional("name", fields::payee_name)? {
         if payee.is_transfer() {
@@ -76,7 +82,7 @@ pub async fn update(
                 "a transfer payee's name follows its account",
             ));
         }
-        check_name_free(plan, &name, Some(&payee_id))?;
+        check_name_free(plan, &name, Some(payee_id))?;
         payee.name = name;
     }
     store.change_plan(&plan_id, |plan| plan.payees.insert(payee_id, payee.clone()))?;
@@ -89,10 +95,11 @@ pub async fn delete(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
     let plan = store.plan(&plan_id)?;
-    if plan.payees.by_id(&payee_id)?.is_transfer() {
+    let payee_id: PayeeId = path_id(&payee_id)?;
+    if plan.payees.by_id(payee_id)?.is_transfer() {
         return Err(ApiError::bad_request("a transfer payee can't be deleted"));
     }
-    if plan.payee_in_use(&payee_id) {
+    if plan.payee_in_use(payee_id) {
         return Err(ApiError::conflict("the payee is used by transactions"));
     }
     store.change_plan(&plan_id, |plan| plan.payees.shift_remove(&payee_id))?;

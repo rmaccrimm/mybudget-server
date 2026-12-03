@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::calendar::days_apart;
 use crate::fields::{MAX_NOTE, MAX_PAYEE_NAME};
+use crate::ids::{AccountId, CategoryId, PayeeId, READY_TO_ASSIGN, TransactionId};
 use crate::model::{
-    BankData, Cleared, Import, Plan, READY_TO_ASSIGN, RECONCILIATION_PAYEE, STARTING_BALANCE_PAYEE,
-    Transaction, new_id,
+    BankData, Cleared, Import, Plan, RECONCILIATION_PAYEE, STARTING_BALANCE_PAYEE, Transaction,
 };
 use crate::ofx::{BankTransaction, Statement, StatementType};
 
@@ -38,7 +38,7 @@ impl StatementKey {
 /// it (SPEC 17.13).
 #[derive(Clone, PartialEq, Debug)]
 pub struct ImportOptions {
-    pub account_id: String,
+    pub account_id: AccountId,
     pub swap_payee_memo: bool,
     pub invert_amounts: bool,
 }
@@ -53,7 +53,7 @@ pub struct StatementRequest {
 /// What importing a statement did (SPEC 17.7): what happened to each of its
 /// bank transactions.
 pub struct StatementResult {
-    pub account_id: String,
+    pub account_id: AccountId,
     /// In the file's order.
     pub outcomes: Vec<Outcome>,
 }
@@ -61,9 +61,9 @@ pub struct StatementResult {
 /// What importing one bank transaction did (SPEC 17.7), by transaction id.
 pub enum Outcome {
     /// It created this transaction (SPEC 17.11).
-    Imported(String),
+    Imported(TransactionId),
     /// It was matched to this transaction (SPEC 17.10).
-    Matched(String),
+    Matched(TransactionId),
     /// It was skipped as a duplicate (SPEC 17.9).
     Duplicate(Duplicate),
     /// It was skipped as dated before the account's start (SPEC 17.17).
@@ -76,7 +76,7 @@ pub enum Outcome {
 pub struct Duplicate {
     #[serde(flatten)]
     pub data: BankData,
-    pub transaction_id: Option<String>,
+    pub transaction_id: Option<TransactionId>,
 }
 
 /// The import id of each of a statement's transactions (SPEC 17.8): its
@@ -139,9 +139,9 @@ fn bank_data(t: &BankTransaction, import_id: String, options: &ImportOptions) ->
 struct Progress {
     /// Transactions imported or matched before the import began that no bank
     /// transaction in it duplicates yet: the second check's candidates.
-    unpaired: HashSet<String>,
+    unpaired: HashSet<TransactionId>,
     /// The import ids of the import's bank transactions so far, by account.
-    seen: HashMap<String, HashSet<String>>,
+    seen: HashMap<AccountId, HashSet<String>>,
 }
 
 /// What happens to a bank transaction (SPEC 17.7). A duplicate's transaction
@@ -153,11 +153,11 @@ enum Action {
     /// Its import id is one the account has had (SPEC 17.9's first check).
     HadId,
     /// It's paired with a transaction imported before (the second check).
-    Paired(String),
+    Paired(TransactionId),
     /// It's matched to this transaction (SPEC 17.10).
-    Matched(String),
+    Matched(TransactionId),
     /// It creates this transaction (SPEC 17.11).
-    Imported(String),
+    Imported(TransactionId),
 }
 
 /// Of `candidates`, the one dated closest to `date`, and then the one
@@ -180,15 +180,13 @@ impl Plan {
 
     /// Whether the transaction's payee is named `name`.
     fn payee_is_named(&self, t: &Transaction, name: &str) -> bool {
-        t.payee_id
-            .as_ref()
-            .is_some_and(|id| self.payees[id].name == name)
+        t.payee_id.is_some_and(|id| self.payees[&id].name == name)
     }
 
     /// The account's start (SPEC 17.17): the date of its earliest starting
     /// balance transaction entered by hand, if it has one. Dates are
     /// `YYYY-MM-DD` strings, which sort in calendar order.
-    fn start_of(&self, account_id: &str) -> Option<&str> {
+    fn start_of(&self, account_id: AccountId) -> Option<&str> {
         self.transactions
             .values()
             .filter(|t| {
@@ -212,7 +210,7 @@ impl Plan {
                 .transactions
                 .values()
                 .filter(|t| t.import.is_some())
-                .map(|t| t.id.clone())
+                .map(|t| t.id)
                 .collect(),
             seen: HashMap::new(),
         };
@@ -242,12 +240,12 @@ impl Plan {
     ) -> Vec<Option<StatementResult>> {
         let mut copy = self.clone();
         let mut results = copy.import(statements, requests);
-        let created: HashSet<String> = results
+        let created: HashSet<TransactionId> = results
             .iter()
             .flatten()
             .flat_map(|r| &r.outcomes)
             .filter_map(|outcome| match outcome {
-                Outcome::Imported(id) => Some(id.clone()),
+                Outcome::Imported(id) => Some(*id),
                 _ => None,
             })
             .collect();
@@ -271,12 +269,12 @@ impl Plan {
         statement: &Statement,
         request: StatementRequest,
         progress: &mut Progress,
-    ) -> (String, Vec<(BankData, Action)>) {
+    ) -> (AccountId, Vec<(BankData, Action)>) {
         let StatementRequest {
             options,
             not_duplicates,
         } = request;
-        let account_id = options.account_id.clone();
+        let account_id = options.account_id;
         let bank: Vec<BankData> = statement
             .transactions
             .iter()
@@ -286,7 +284,7 @@ impl Plan {
 
         // Bank transactions dated before the start are skipped before any
         // check, and take no part in them (SPEC 17.17).
-        let start = self.start_of(&account_id).map(str::to_owned);
+        let start = self.start_of(account_id).map(str::to_owned);
         let before_start: Vec<bool> = bank
             .iter()
             .map(|b| {
@@ -300,7 +298,7 @@ impl Plan {
         // An id counts as had from an earlier bank transaction in this
         // import into the account, too, whatever became of that one.
         let had = self.import_ids.get(&account_id);
-        let seen = progress.seen.entry(account_id.clone()).or_default();
+        let seen = progress.seen.entry(account_id).or_default();
         let had_id: Vec<bool> = bank
             .iter()
             .zip(&before_start)
@@ -315,7 +313,7 @@ impl Plan {
         // A transaction that a first-check duplicate duplicates can't also be
         // paired by the second check.
         for (data, _) in bank.iter().zip(&had_id).filter(|(_, had_id)| **had_id) {
-            if let Some(t) = self.imported_as(&account_id, &data.id) {
+            if let Some(t) = self.imported_as(account_id, &data.id) {
                 progress.unpaired.remove(&t.id);
             }
         }
@@ -327,22 +325,22 @@ impl Plan {
             } else if had_id {
                 Action::HadId
             } else if let Some(paired) = (!not_duplicates.contains(&data.id))
-                .then(|| self.earlier_duplicate(&account_id, &data, &progress.unpaired))
+                .then(|| self.earlier_duplicate(account_id, &data, &progress.unpaired))
                 .flatten()
             {
                 progress.unpaired.remove(&paired);
                 Action::Paired(paired)
             } else {
                 self.import_ids
-                    .entry(account_id.clone())
+                    .entry(account_id)
                     .or_default()
                     .insert(data.id.clone());
-                match self.match_for(&account_id, &data) {
+                match self.match_for(account_id, &data) {
                     Some(id) => {
-                        self.mark_matched(&id, data.clone());
+                        self.mark_matched(id, data.clone());
                         Action::Matched(id)
                     }
-                    None => Action::Imported(self.add_imported(&account_id, data.clone())),
+                    None => Action::Imported(self.add_imported(account_id, data.clone())),
                 }
             };
             outcomes.push((data, action));
@@ -354,7 +352,7 @@ impl Plan {
 
     /// The account's transaction whose `import` has this import id, if any
     /// (SPEC 17.9's first check).
-    fn imported_as(&self, account_id: &str, import_id: &str) -> Option<&Transaction> {
+    fn imported_as(&self, account_id: AccountId, import_id: &str) -> Option<&Transaction> {
         self.transactions.values().find(|t| {
             t.account_id == account_id && t.import.as_ref().is_some_and(|i| i.data.id == import_id)
         })
@@ -364,22 +362,22 @@ impl Plan {
     /// transaction duplicates, if any (SPEC 17.9's second check).
     fn earlier_duplicate(
         &self,
-        account_id: &str,
+        account_id: AccountId,
         data: &BankData,
-        unpaired: &HashSet<String>,
-    ) -> Option<String> {
+        unpaired: &HashSet<TransactionId>,
+    ) -> Option<TransactionId> {
         let candidates = self.transactions.values().filter(|t| {
             unpaired.contains(&t.id)
                 && t.account_id == account_id
                 && t.amount == data.amount
                 && days_apart(&t.date, &data.date) <= 2
         });
-        Some(closest(candidates, &data.date)?.id.clone())
+        Some(closest(candidates, &data.date)?.id)
     }
 
     /// The transaction entered by hand that a bank transaction matches, if
     /// any (SPEC 17.10).
-    fn match_for(&self, account_id: &str, data: &BankData) -> Option<String> {
+    fn match_for(&self, account_id: AccountId, data: &BankData) -> Option<TransactionId> {
         let candidates = self.transactions.values().filter(|t| {
             t.account_id == account_id
                 && t.import.is_none()
@@ -388,15 +386,15 @@ impl Plan {
                 && t.amount == data.amount
                 && days_apart(&t.date, &data.date) <= 10
         });
-        Some(closest(candidates, &data.date)?.id.clone())
+        Some(closest(candidates, &data.date)?.id)
     }
 
     /// Matches a transaction to a bank transaction: only its `import`,
     /// `cleared` and `approved` change (SPEC 17.10).
-    fn mark_matched(&mut self, transaction_id: &str, data: BankData) {
+    fn mark_matched(&mut self, transaction_id: TransactionId, data: BankData) {
         let t = self
             .transactions
-            .get_mut(transaction_id)
+            .get_mut(&transaction_id)
             .expect("the match is in the plan");
         t.import = Some(Import {
             data,
@@ -410,38 +408,35 @@ impl Plan {
 
     /// Creates a transaction from a bank transaction (SPEC 17.11), returning
     /// its id.
-    fn add_imported(&mut self, account_id: &str, data: BankData) -> String {
+    fn add_imported(&mut self, account_id: AccountId, data: BankData) -> TransactionId {
         let payee_id = data.payee_name.as_deref().map(|n| self.payee_by_name(n));
-        let category_id = self.imported_category(account_id, payee_id.as_deref(), data.amount);
-        let t = Transaction {
-            id: new_id(),
-            account_id: account_id.to_owned(),
+        let category_id = self.imported_category(account_id, payee_id, data.amount);
+        let id: TransactionId = self.next_id();
+        let transaction = Transaction {
             date: data.date.clone(),
             amount: data.amount,
             payee_id,
             category_id,
             memo: data.memo.clone(),
             cleared: Cleared::Cleared,
-            approved: false,
             import: Some(Import {
                 data,
                 matched: false,
             }),
-            ..Default::default()
+            ..Transaction::new(id, account_id)
         };
-        let id = t.id.clone();
-        self.transactions.insert(id.clone(), t);
+        self.transactions.insert(id, transaction);
         id
     }
 
     /// An imported transaction's category (SPEC 17.12).
     fn imported_category(
         &self,
-        account_id: &str,
-        payee_id: Option<&str>,
+        account_id: AccountId,
+        payee_id: Option<PayeeId>,
         amount: i64,
-    ) -> Option<String> {
-        let kind = self.accounts[account_id].kind;
+    ) -> Option<CategoryId> {
+        let kind = self.accounts[&account_id].kind;
         if !kind.on_budget() {
             return None;
         }
@@ -449,14 +444,14 @@ impl Plan {
             self.transactions
                 .values()
                 .rev()
-                .filter(|t| t.payee_id.as_deref() == Some(payee))
-                .find_map(|t| t.category_id.clone())
+                .filter(|t| t.payee_id == Some(payee))
+                .find_map(|t| t.category_id)
         });
-        payees_last.or_else(|| (amount > 0 && kind.is_cash()).then(|| READY_TO_ASSIGN.to_owned()))
+        payees_last.or_else(|| (amount > 0 && kind.is_cash()).then_some(READY_TO_ASSIGN))
     }
 
     /// What importing a statement did, once the whole import is done.
-    fn result(&self, account_id: String, actions: Vec<(BankData, Action)>) -> StatementResult {
+    fn result(&self, account_id: AccountId, actions: Vec<(BankData, Action)>) -> StatementResult {
         let outcomes = actions
             .into_iter()
             .map(|(data, action)| match action {
@@ -468,9 +463,7 @@ impl Plan {
                     transaction_id: Some(id),
                 }),
                 Action::HadId => {
-                    let transaction_id = self
-                        .imported_as(&account_id, &data.id)
-                        .map(|t| t.id.clone());
+                    let transaction_id = self.imported_as(account_id, &data.id).map(|t| t.id);
                     Outcome::Duplicate(Duplicate {
                         data,
                         transaction_id,
@@ -487,13 +480,13 @@ impl Plan {
     /// Undoes a match (SPEC 17.14): the transaction loses its `import`, and
     /// the bank transaction creates a new one. The caller checks the
     /// transaction was matched. Returns the new transaction's id.
-    pub fn unmatch(&mut self, transaction_id: &str) -> String {
+    pub fn unmatch(&mut self, transaction_id: TransactionId) -> TransactionId {
         let t = self
             .transactions
-            .get_mut(transaction_id)
+            .get_mut(&transaction_id)
             .expect("the caller found the transaction");
         let import = t.import.take().expect("the caller checked it was matched");
-        let account_id = t.account_id.clone();
-        self.add_imported(&account_id, import.data)
+        let account_id = t.account_id;
+        self.add_imported(account_id, import.data)
     }
 }

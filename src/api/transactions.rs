@@ -3,7 +3,8 @@
 //! `POST` and `PATCH` both work out the transaction the request asks for
 //! (a [`Desired`]), check it against every rule a transaction must meet, and
 //! only then change anything: create a payee named by `payee_name`, create or
-//! delete a transfer's other half, and store the result (SPEC 3.11, 8.6).
+//! delete a transfer's other half, and store the result (SPEC 3.11, 8.6). The
+//! ids of what's created come from the plan inside that change.
 
 use axum::{
     Json,
@@ -15,13 +16,14 @@ use axum::{
 use serde::Serialize;
 
 use crate::AppState;
+use crate::api::path_id;
 use crate::calendar;
 use crate::error::ApiError;
 use crate::fields::{self, Body, Patch};
+use crate::ids::{AccountId, CategoryId, Id, PayeeId, READY_TO_ASSIGN, TransactionId};
 use crate::json::Json as JsonValue;
 use crate::model::{
-    Account, AccountType, ById, Cleared, FlagColor, Plan, READY_TO_ASSIGN, Subtransaction,
-    Transaction, new_id,
+    Account, AccountType, ById, Cleared, FlagColor, Plan, Subtransaction, Transaction,
 };
 
 // ---------------------------------------------------------------------------
@@ -29,8 +31,8 @@ use crate::model::{
 
 /// A category id in a body must name something that exists: Ready to
 /// Assign or one of the plan's categories (SPEC 3.4, 4.5).
-fn category_id(plan: &Plan, field: &str, v: &JsonValue) -> Result<String, ApiError> {
-    let id = fields::string(field, v)?;
+fn category_id(plan: &Plan, field: &str, v: &JsonValue) -> Result<CategoryId, ApiError> {
+    let id = fields::id::<CategoryId>(field, v)?;
     if id != READY_TO_ASSIGN && !plan.categories.contains_key(&id) {
         return Err(ApiError::bad_request(format!(
             "{field} doesn't name one of the plan's categories"
@@ -59,12 +61,12 @@ fn subtransactions(
 
 /// The fields of SPEC 8.1, each checked whenever it's present (SPEC 3.6).
 struct Input {
-    account_id: Option<String>,
+    account_id: Option<AccountId>,
     date: Option<String>,
     amount: Option<i64>,
     /// Who the request says the payee is, if it says.
     payee: Option<PayeeChoice>,
-    category_id: Patch<String>,
+    category_id: Patch<CategoryId>,
     memo: Patch<String>,
     cleared: Option<Cleared>,
     approved: Option<bool>,
@@ -74,13 +76,13 @@ struct Input {
 
 impl Input {
     fn parse(plan: &Plan, body: &Body) -> Result<Self, ApiError> {
-        let payee_id = body.nullable("payee_id", fields::string)?;
+        let payee_id = body.nullable("payee_id", fields::id::<PayeeId>)?;
         if let Patch::Set(id) = &payee_id {
-            plan.payees.referenced("payee_id", id)?;
+            plan.payees.referenced("payee_id", *id)?;
         }
         let payee_name = body.nullable("payee_name", fields::payee_name)?;
         Ok(Self {
-            account_id: body.optional("account_id", fields::string)?,
+            account_id: body.optional("account_id", fields::id::<AccountId>)?,
             date: body.optional("date", fields::date)?,
             amount: body.optional("amount", fields::amount)?,
             payee: PayeeChoice::requested(payee_id, payee_name),
@@ -102,7 +104,7 @@ impl Input {
 /// once the request is known to succeed.
 enum PayeeChoice {
     NoPayee,
-    Id(String),
+    Id(PayeeId),
     Name(String),
 }
 
@@ -110,7 +112,7 @@ impl PayeeChoice {
     /// The payee a body asks for, or `None` if it leaves the payee as it is.
     /// A `payee_id` wins over a `payee_name`; `payee_id: null` asks for no
     /// payee, and `payee_name: null` alone asks for nothing.
-    fn requested(payee_id: Patch<String>, payee_name: Patch<String>) -> Option<Self> {
+    fn requested(payee_id: Patch<PayeeId>, payee_name: Patch<String>) -> Option<Self> {
         match (payee_id, payee_name) {
             (Patch::Set(id), _) => Some(Self::Id(id)),
             (_, Patch::Set(name)) => Some(Self::Name(name)),
@@ -119,7 +121,7 @@ impl PayeeChoice {
         }
     }
 
-    fn from_id(payee_id: Option<String>) -> Self {
+    fn from_id(payee_id: Option<PayeeId>) -> Self {
         payee_id.map_or(Self::NoPayee, Self::Id)
     }
 }
@@ -132,7 +134,7 @@ struct Desired {
     payee: PayeeChoice,
     /// The transaction's category; for a transfer between an on-budget and a
     /// tracking account, the on-budget half's (SPEC 9.3).
-    category: Option<String>,
+    category: Option<CategoryId>,
     memo: Option<String>,
     cleared: Cleared,
     approved: bool,
@@ -160,7 +162,7 @@ fn category_side(this: AccountType, other: AccountType) -> CategorySide {
 
 impl CategorySide {
     /// The categories of this half and the other.
-    fn split(self, category: Option<String>) -> (Option<String>, Option<String>) {
+    fn split(self, category: Option<CategoryId>) -> (Option<CategoryId>, Option<CategoryId>) {
         match self {
             Self::This => (category, None),
             Self::Other => (None, category),
@@ -174,17 +176,21 @@ fn transfer_target<'a>(plan: &'a Plan, payee: &PayeeChoice) -> Option<&'a Accoun
     let PayeeChoice::Id(id) = payee else {
         return None;
     };
-    let account_id = plan.payees.get(id)?.transfer_account_id.as_ref()?;
-    plan.accounts.get(account_id)
+    let account_id = plan.payees.get(id)?.transfer_account_id?;
+    plan.accounts.get(&account_id)
 }
 
 /// A category in an on-budget account: a user category or Ready to Assign,
 /// never a payment category (SPEC 8.2).
-fn check_on_budget_category(plan: &Plan, field: &str, category: &str) -> Result<(), ApiError> {
+fn check_on_budget_category(
+    plan: &Plan,
+    field: &str,
+    category: CategoryId,
+) -> Result<(), ApiError> {
     if category == READY_TO_ASSIGN {
         return Ok(());
     }
-    match plan.categories.get(category) {
+    match plan.categories.get(&category) {
         Some(c) if c.payment_account_id.is_none() => Ok(()),
         Some(_) => Err(ApiError::bad_request(format!(
             "{field} can't be a credit card payment category"
@@ -198,23 +204,21 @@ fn check_on_budget_category(plan: &Plan, field: &str, category: &str) -> Result<
 /// The category of an on-budget account's transaction that isn't a split:
 /// as [`check_on_budget_category`] says, or none, which leaves it
 /// uncategorized (SPEC 8.2, 16.1).
-fn check_optional_category(plan: &Plan, category: Option<&str>) -> Result<(), ApiError> {
+fn check_optional_category(plan: &Plan, category: Option<CategoryId>) -> Result<(), ApiError> {
     category.map_or(Ok(()), |c| check_on_budget_category(plan, "category_id", c))
 }
 
-/// Where a valid transfer goes.
-struct Transfer<'a> {
-    to: &'a Account,
+/// Where a valid transfer goes (SPEC 9.1). Owned, so the change can make the
+/// other half with the plan's ids.
+struct Transfer {
+    account: AccountId,
+    kind: AccountType,
     side: CategorySide,
 }
 
 /// Checks every rule a transaction must meet (SPEC 8.2, 9.2, 9.3, 10.1,
 /// 10.2) in `account`. Returns where it transfers to, if it's a transfer.
-fn validate<'a>(
-    plan: &'a Plan,
-    account: &Account,
-    d: &Desired,
-) -> Result<Option<Transfer<'a>>, ApiError> {
+fn validate(plan: &Plan, account: &Account, d: &Desired) -> Result<Option<Transfer>, ApiError> {
     let on_budget = account.kind.on_budget();
     let target = transfer_target(plan, &d.payee);
     if let Some(to) = target {
@@ -233,10 +237,14 @@ fn validate<'a>(
             }
             CategorySide::Neither => {}
             CategorySide::This | CategorySide::Other => {
-                check_optional_category(plan, d.category.as_deref())?;
+                check_optional_category(plan, d.category)?;
             }
         }
-        return Ok(Some(Transfer { to, side }));
+        return Ok(Some(Transfer {
+            account: to.id,
+            kind: to.kind,
+            side,
+        }));
     }
     if !d.subs.is_empty() {
         if !on_budget {
@@ -256,10 +264,10 @@ fn validate<'a>(
             ));
         }
         for s in &d.subs {
-            check_on_budget_category(plan, "a subtransaction's category_id", &s.category_id)?;
+            check_on_budget_category(plan, "a subtransaction's category_id", s.category_id)?;
         }
     } else if on_budget {
-        check_optional_category(plan, d.category.as_deref())?;
+        check_optional_category(plan, d.category)?;
     } else if d.category.is_some() {
         return Err(ApiError::bad_request(
             "category_id must be null in a tracking account",
@@ -277,29 +285,28 @@ fn kept_category(
     account: &Account,
     target: Option<&Account>,
     split: bool,
-) -> Option<String> {
+) -> Option<CategoryId> {
     if split {
         return None;
     }
     match target {
         Some(to) if to.id != account.id => match category_side(account.kind, to.kind) {
             CategorySide::Neither => None,
-            CategorySide::This => t.category_id.clone(),
+            CategorySide::This => t.category_id,
             // A tracking half's category is on its on-budget half.
             CategorySide::Other => t
                 .transfer_transaction_id
-                .as_ref()
-                .and_then(|id| plan.transactions.get(id))
-                .and_then(|x| x.category_id.clone()),
+                .and_then(|id| plan.transactions.get(&id))
+                .and_then(|x| x.category_id),
         },
-        _ => t.category_id.clone(),
+        _ => t.category_id,
     }
 }
 
 // ---------------------------------------------------------------------------
 // Changes
 
-fn resolve_payee(plan: &mut Plan, payee: PayeeChoice) -> Option<String> {
+fn resolve_payee(plan: &mut Plan, payee: PayeeChoice) -> Option<PayeeId> {
     match payee {
         PayeeChoice::NoPayee => None,
         PayeeChoice::Id(id) => Some(id),
@@ -307,24 +314,28 @@ fn resolve_payee(plan: &mut Plan, payee: PayeeChoice) -> Option<String> {
     }
 }
 
-/// The other half of the transfer `t` from `from` into `to` (SPEC 9.1),
-/// linking `t` to it.
-fn other_half(t: &mut Transaction, from: &Account, to: &Account) -> Transaction {
+/// Makes the other half of the transfer `t` (SPEC 9.1), from the transfer
+/// payee `from_payee` into `to`, and links `t` to it. Called inside a change,
+/// since the half takes its id from the plan.
+fn other_half(
+    plan: &mut Plan,
+    t: &mut Transaction,
+    from_payee: PayeeId,
+    to: &Transfer,
+) -> Transaction {
     let half = Transaction {
-        id: new_id(),
-        account_id: to.id.clone(),
         date: t.date.clone(),
         amount: -t.amount,
-        payee_id: Some(from.transfer_payee_id.clone()),
+        payee_id: Some(from_payee),
         memo: t.memo.clone(),
         cleared: Cleared::default_for(to.kind),
         approved: true,
-        transfer_account_id: Some(t.account_id.clone()),
-        transfer_transaction_id: Some(t.id.clone()),
-        ..Default::default()
+        transfer_account_id: Some(t.account_id),
+        transfer_transaction_id: Some(t.id),
+        ..Transaction::new(plan.next_id(), to.account)
     };
-    t.transfer_account_id = Some(half.account_id.clone());
-    t.transfer_transaction_id = Some(half.id.clone());
+    t.transfer_account_id = Some(to.account);
+    t.transfer_transaction_id = Some(half.id);
     half
 }
 
@@ -346,8 +357,8 @@ impl Desired {
 /// transfer.
 fn place_category(
     transfer: Option<&Transfer>,
-    category: Option<String>,
-) -> (Option<String>, Option<String>) {
+    category: Option<CategoryId>,
+) -> (Option<CategoryId>, Option<CategoryId>) {
     match transfer {
         Some(x) => x.side.split(category),
         None => (category, None),
@@ -371,7 +382,7 @@ pub async fn create(
         .ok_or_else(|| fields::missing("account_id"))?;
     let date = input.date.ok_or_else(|| fields::missing("date"))?;
     let amount = input.amount.ok_or_else(|| fields::missing("amount"))?;
-    let account = plan.accounts.referenced("account_id", &account_id)?;
+    let account = plan.accounts.referenced("account_id", account_id)?;
     let d = Desired {
         date,
         amount,
@@ -384,25 +395,25 @@ pub async fn create(
         subs: input.subtransactions.unwrap_or_default(),
     };
     let transfer = validate(plan, account, &d)?;
-
-    let mut t = Transaction {
-        id: new_id(),
-        account_id,
-        ..Default::default()
-    };
-    d.apply(&mut t);
-    let half = transfer.as_ref().map(|x| other_half(&mut t, account, x.to));
-    let (category, other_category) = place_category(transfer.as_ref(), d.category);
-    t.category_id = category;
+    let from_payee = account.transfer_payee_id;
 
     // Everything is checked: from here on only the save can fail
     // (SPEC 3.11, 15.10).
     let t = store.change_plan(&plan_id, |plan| {
+        let mut t = Transaction::new(plan.next_id(), account_id);
+        d.apply(&mut t);
         t.payee_id = resolve_payee(plan, d.payee);
-        plan.transactions.insert(t.id.clone(), t.clone());
+        let (category, other_category) = place_category(transfer.as_ref(), d.category);
+        t.category_id = category;
+        // The other half is made before `t` is stored, so it's the later
+        // object, as its id is (SPEC 3.5).
+        let half = transfer
+            .as_ref()
+            .map(|to| other_half(plan, &mut t, from_payee, to));
+        plan.transactions.insert(t.id, t.clone());
         if let Some(mut half) = half {
             half.category_id = other_category;
-            plan.transactions.insert(half.id.clone(), half);
+            plan.transactions.insert(half.id, half);
         }
         t
     })?;
@@ -414,13 +425,9 @@ pub async fn get(
     Path((plan_id, transaction_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let store = state.store();
-    Ok(Json(
-        store
-            .plan(&plan_id)?
-            .transactions
-            .by_id(&transaction_id)?
-            .clone(),
-    ))
+    let plan = store.plan(&plan_id)?;
+    let transaction_id: TransactionId = path_id(&transaction_id)?;
+    Ok(Json(plan.transactions.by_id(transaction_id)?.clone()))
 }
 
 pub async fn update(
@@ -430,14 +437,11 @@ pub async fn update(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
     let plan = store.plan(&plan_id)?;
-    let mut t = plan.transactions.by_id(&transaction_id)?.clone();
+    let transaction_id: TransactionId = path_id(&transaction_id)?;
+    let mut t = plan.transactions.by_id(transaction_id)?.clone();
     let body = Body::parse(&body)?;
     let input = Input::parse(plan, &body)?;
-    if input
-        .account_id
-        .as_ref()
-        .is_some_and(|a| *a != t.account_id)
-    {
+    if input.account_id.is_some_and(|a| a != t.account_id) {
         return Err(ApiError::bad_request(
             "a transaction's account can't change",
         ));
@@ -448,7 +452,7 @@ pub async fn update(
         .expect("a transaction's account exists");
     let payee = input
         .payee
-        .unwrap_or_else(|| PayeeChoice::from_id(t.payee_id.clone()));
+        .unwrap_or_else(|| PayeeChoice::from_id(t.payee_id));
     let subs = input
         .subtransactions
         .unwrap_or_else(|| t.subtransactions.clone());
@@ -475,23 +479,20 @@ pub async fn update(
         subs,
     };
     let transfer = validate(plan, account, &d)?;
+    let from_payee = account.transfer_payee_id;
 
     d.apply(&mut t);
     // The other half stays only if it's still in the account transferred
     // to (SPEC 9.5); otherwise it goes, and a new one comes if needed.
     let keeps_partner = transfer
         .as_ref()
-        .is_some_and(|x| t.transfer_account_id.as_ref() == Some(&x.to.id));
+        .is_some_and(|x| t.transfer_account_id == Some(x.account));
     let dropped_partner = if keeps_partner {
         None
     } else {
         t.transfer_account_id = None;
         t.transfer_transaction_id.take()
     };
-    let new_half = transfer
-        .as_ref()
-        .filter(|_| !keeps_partner)
-        .map(|x| other_half(&mut t, account, x.to));
     let (category, other_category) = place_category(transfer.as_ref(), d.category);
     t.category_id = category;
 
@@ -499,27 +500,27 @@ pub async fn update(
     // (SPEC 3.11, 15.10).
     let t = store.change_plan(&plan_id, |plan| {
         if let Some(id) = dropped_partner {
-            plan.remove_transaction(&id);
+            plan.remove_transaction(id);
         }
         t.payee_id = resolve_payee(plan, d.payee);
         if keeps_partner {
             // Date and amount follow on the other half (SPEC 9.4).
             let id = t
                 .transfer_transaction_id
-                .as_ref()
                 .expect("a transfer links its other half");
             let partner = plan
                 .transactions
-                .get_mut(id)
+                .get_mut(&id)
                 .expect("a transfer's other half exists");
             partner.date.clone_from(&t.date);
             partner.amount = -t.amount;
             partner.category_id = other_category;
-        } else if let Some(mut half) = new_half {
+        } else if let Some(to) = &transfer {
+            let mut half = other_half(plan, &mut t, from_payee, to);
             half.category_id = other_category;
-            plan.transactions.insert(half.id.clone(), half);
+            plan.transactions.insert(half.id, half);
         }
-        plan.transactions.insert(t.id.clone(), t.clone());
+        plan.transactions.insert(t.id, t.clone());
         t
     })?;
     Ok(Json(t))
@@ -530,14 +531,18 @@ pub async fn delete(
     Path((plan_id, transaction_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
-    let t = store.plan(&plan_id)?.transactions.by_id(&transaction_id)?;
+    let plan = store.plan(&plan_id)?;
+    let transaction_id: TransactionId = path_id(&transaction_id)?;
     // Deleting either half of a transfer deletes both (SPEC 9.6).
-    let partner = t.transfer_transaction_id.clone();
+    let partner = plan
+        .transactions
+        .by_id(transaction_id)?
+        .transfer_transaction_id;
     store.change_plan(&plan_id, |plan| {
         if let Some(partner) = partner {
-            plan.remove_transaction(&partner);
+            plan.remove_transaction(partner);
         }
-        plan.remove_transaction(&transaction_id);
+        plan.remove_transaction(transaction_id);
     })?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -555,13 +560,15 @@ pub async fn unmatch(
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
-    let t = store.plan(&plan_id)?.transactions.by_id(&transaction_id)?;
+    let plan = store.plan(&plan_id)?;
+    let transaction_id: TransactionId = path_id(&transaction_id)?;
+    let t = plan.transactions.by_id(transaction_id)?;
     Body::parse(&body)?;
     if !t.import.as_ref().is_some_and(|i| i.matched) {
         return Err(ApiError::conflict("the transaction isn't matched"));
     }
     let unmatched = store.change_plan(&plan_id, |plan| {
-        let imported = plan.unmatch(&transaction_id);
+        let imported = plan.unmatch(transaction_id);
         Unmatched {
             transaction: plan.transactions[&transaction_id].clone(),
             imported: plan.transactions[&imported].clone(),
@@ -607,9 +614,11 @@ pub async fn list(
             }
         };
         match key.as_str() {
-            "account_id" => account_id = Some(value),
-            "payee_id" => payee_id = Some(value),
-            "category_id" => category_id = Some(value),
+            // Each filter is `None` for an id that isn't written as one: it
+            // names nothing, so it matches nothing (SPEC 8.5).
+            "account_id" => account_id = Some(AccountId::parse(&value)),
+            "payee_id" => payee_id = Some(PayeeId::parse(&value)),
+            "category_id" => category_id = Some(CategoryId::parse(&value)),
             "since_date" => since = Some(date(value)?),
             "until_date" => until = Some(date(value)?),
             "approved" => approved = Some(boolean_param(&key, &value)?),
@@ -620,13 +629,9 @@ pub async fn list(
     let mut list: Vec<Transaction> = plan
         .transactions
         .values()
-        .filter(|t| account_id.as_ref().is_none_or(|a| &t.account_id == a))
-        .filter(|t| {
-            payee_id
-                .as_ref()
-                .is_none_or(|p| t.payee_id.as_ref() == Some(p))
-        })
-        .filter(|t| category_id.as_ref().is_none_or(|c| t.has_category(c)))
+        .filter(|t| account_id.is_none_or(|a| a == Some(t.account_id)))
+        .filter(|t| payee_id.is_none_or(|p| p.is_some_and(|p| t.payee_id == Some(p))))
+        .filter(|t| category_id.is_none_or(|c| c.is_some_and(|c| t.has_category(c))))
         .filter(|t| since.as_ref().is_none_or(|d| &t.date >= d))
         .filter(|t| until.as_ref().is_none_or(|d| &t.date <= d))
         .filter(|t| approved.is_none_or(|a| t.approved == a))

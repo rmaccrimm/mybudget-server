@@ -368,6 +368,19 @@ fn categories_and_groups() {
         json!({"id": bid, "name": "Bills", "hidden": false, "internal": false, "categories": []})
     );
     let housing = id(&expect(post(&s, &groups, r#"{"name": "Housing"}"#), 201));
+    // Each plan numbers its own groups (SPEC 3.5), so the other plan's first
+    // group would have this plan's number 3. The filler groups put its "X"
+    // above every group this plan has, so it names nothing here (SPEC 4.5).
+    for _ in 0..5 {
+        expect(
+            post(
+                &s,
+                &format!("/plans/{other}/category_groups"),
+                r#"{"name": "Filler"}"#,
+            ),
+            201,
+        );
+    }
     let foreign = id(&expect(
         post(
             &s,
@@ -425,8 +438,9 @@ fn categories_and_groups() {
     assert_eq!(expect(patch(&s, &ccp_path, "{}"), 200)["internal"], true);
     err(&delete(&s, &ccp_path), 400);
     err(&delete(&s, &gpath), 409);
+    // The other plan has no group 999, so the path names nothing there (SPEC 4.5).
     err(
-        &get(&s, &format!("/plans/{other}/category_groups/{bid}")),
+        &get(&s, &format!("/plans/{other}/category_groups/999")),
         404,
     );
 

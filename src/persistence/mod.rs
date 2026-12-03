@@ -48,11 +48,16 @@ fn migrations() -> Migrations<'static> {
             // SQLite's own check of the links, so a file whose links don't
             // hold fails to upgrade and is left as it was (SPEC 15.7, 15.8).
             .foreign_key_check(),
+        M::up(include_str!("../../migrations/06-integer-ids/up.sql"))
+            .down(include_str!("../../migrations/06-integer-ids/down.sql"))
+            // As for version 5: a link that names no row fails the upgrade,
+            // which leaves the file as it was (SPEC 15.7, 15.8).
+            .foreign_key_check(),
     ])
 }
 
 /// The schema version this server writes: the number of [`migrations`].
-const LATEST: usize = 5;
+const LATEST: usize = 6;
 
 /// Migration 5's downgrade hook (SPEC 15.9, 19.1). Version 4 keeps each
 /// pending import's transaction count, which SQL can't work out from the
@@ -494,32 +499,34 @@ mod tests {
         migrations().to_latest(&mut conn).unwrap();
         conn.execute_batch(
             "INSERT INTO plan VALUES ('p', 'Household', 'USD', 1); \
-             INSERT INTO account (id, position, name, type, closed, note) \
-             VALUES ('a', 1, 'Checking', 'checking', 0, NULL);",
+             INSERT INTO account (id, name, type, closed, note) \
+             VALUES (10, 'Checking', 'checking', 0, NULL);",
         )
         .unwrap();
         for sql in [
             "INSERT INTO plan VALUES ('q', 'Other', 'usd', 1)",
             "INSERT INTO plan VALUES ('q', 'Other', 'US', 1)",
-            "INSERT INTO account (id, position, name, type, closed, note) \
-             VALUES ('b', 2, 'Savings', 'Checking', 0, NULL)",
-            "INSERT INTO account (id, position, name, type, closed, note) \
-             VALUES ('b', 2, '', 'checking', 0, NULL)",
-            "INSERT INTO transactions (id, position, account_id, date, amount, cleared, approved) \
-             VALUES ('t', 1, 'a', '2026-02-30', 0, 'uncleared', 0)",
-            "INSERT INTO transactions (id, position, account_id, date, amount, cleared, approved) \
-             VALUES ('t', 1, 'a', '2026-10-05', 0, 'uncleared', 2)",
-            "INSERT INTO assignment_history (id, position, category_id, month, date, amount) \
-             VALUES ('h', 1, 'ready_to_assign', '2026-13', '2026-10-01', 0)",
+            "INSERT INTO account (id, name, type, closed, note) \
+             VALUES (11, 'Savings', 'Checking', 0, NULL)",
+            "INSERT INTO account (id, name, type, closed, note) \
+             VALUES (11, '', 'checking', 0, NULL)",
+            "INSERT INTO transactions (id, account_id, date, amount, cleared, approved) \
+             VALUES (1, 10, '2026-02-30', 0, 'uncleared', 0)",
+            "INSERT INTO transactions (id, account_id, date, amount, cleared, approved) \
+             VALUES (1, 10, '2026-10-05', 0, 'uncleared', 2)",
+            "INSERT INTO transactions (id, account_id, date, amount, cleared, approved) \
+             VALUES ('t', 10, '2026-10-05', 0, 'uncleared', 0)",
+            "INSERT INTO assignment_history (id, category_id, month, date, amount) \
+             VALUES (1, 1, '2026-13', '2026-10-01', 0)",
             "INSERT INTO import_file_hash (sha256) VALUES ('ABC')",
         ] {
             assert!(conn.execute(sql, []).is_err(), "accepted: {sql}");
         }
         conn.execute_batch(
-            "INSERT INTO transactions (id, position, account_id, date, amount, cleared, approved) \
-             VALUES ('t', 1, 'a', '2026-10-05', 0, 'uncleared', 0); \
-             INSERT INTO assignment_history (id, position, category_id, month, date, amount) \
-             VALUES ('h', 2, 'ready_to_assign', '2026-10', '2026-10-01', 5);",
+            "INSERT INTO transactions (id, account_id, date, amount, cleared, approved) \
+             VALUES (1, 10, '2026-10-05', 0, 'uncleared', 0); \
+             INSERT INTO assignment_history (id, category_id, month, date, amount) \
+             VALUES (1, 1, '2026-10', '2026-10-01', 5);",
         )
         .unwrap();
     }

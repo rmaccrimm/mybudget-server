@@ -14,10 +14,11 @@ use serde::Serialize;
 
 use crate::calendar::Month;
 use crate::cut::{CutLines, Parts, cut_lines};
-use crate::model::{Assigned, Plan, READY_TO_ASSIGN, Target, Transaction};
+use crate::ids::{CategoryId, READY_TO_ASSIGN};
+use crate::model::{Assigned, Plan, Target, Transaction};
 
 /// Whose figures these are: a category's id, or [`UNCATEGORIZED`].
-type Key<'a> = Option<&'a str>;
+type Key = Option<CategoryId>;
 
 /// Uncategorized (SPEC 16.2), which has no id: its entry's `category_id` is
 /// `null` (SPEC 16.3).
@@ -26,7 +27,7 @@ const UNCATEGORIZED: Key = None;
 /// A category's figures for one month (SPEC 11.3, 16.3).
 #[derive(Serialize)]
 pub struct Entry {
-    pub category_id: Option<String>,
+    pub category_id: Option<CategoryId>,
     pub assigned: i64,
     pub activity: i64,
     pub available: i64,
@@ -91,8 +92,8 @@ struct Raw {
     /// The sum of its cash parts: its lines in cash accounts, and the cash
     /// parts of its lines in credit accounts (SPEC 20.2).
     cash: i64,
-    /// net(K) per credit account, keyed by the account's creation order: the
-    /// sum of the credit parts of its lines in K.
+    /// net(K) per credit account, in the order the accounts were made (SPEC
+    /// 12.2): the sum of the credit parts of its lines in K.
     credit: BTreeMap<usize, i64>,
 }
 
@@ -105,11 +106,11 @@ fn add_to(map: &mut BTreeMap<Month, i64>, month: Month, amount: i64) {
 /// in place by `field`.
 fn with_assigned<T: Default>(
     assigned: &Assigned,
-    category_id: &str,
+    category_id: CategoryId,
     field: impl Fn(&mut T) -> &mut i64,
 ) -> BTreeMap<Month, T> {
     let mut map: BTreeMap<Month, T> = BTreeMap::new();
-    for (&m, &a) in assigned.get(category_id).into_iter().flatten() {
+    for (&m, &a) in assigned.get(&category_id).into_iter().flatten() {
         *field(map.entry(m).or_default()) = a;
     }
     map
@@ -119,7 +120,7 @@ fn with_assigned<T: Default>(
 pub struct Budget<'a> {
     plan: &'a Plan,
     /// Per category, the months it has an assignment or activity in.
-    cells: HashMap<Key<'a>, BTreeMap<Month, Cell>>,
+    cells: HashMap<Key, BTreeMap<Month, Cell>>,
     /// Income by month (SPEC 11.6).
     income: BTreeMap<Month, i64>,
     /// Cash advances by month (SPEC 12.5).
@@ -127,25 +128,25 @@ pub struct Budget<'a> {
 }
 
 /// A plan's lines, gathered by category and month (SPEC 11.1, 12.5).
-struct Lines<'a> {
+struct Lines {
     /// Per user category, Uncategorized included, its raw figures by month.
-    raw: HashMap<Key<'a>, BTreeMap<Month, Raw>>,
+    raw: HashMap<Key, BTreeMap<Month, Raw>>,
     /// Payment categories' activity, by account index and month.
     payment_activity: HashMap<usize, BTreeMap<Month, i64>>,
     income: BTreeMap<Month, i64>,
     cash_advances: BTreeMap<Month, i64>,
 }
 
-impl<'a> Lines<'a> {
-    fn gather(plan: &'a Plan, assigned: &Assigned, cut: &CutLines<'a>) -> Self {
+impl Lines {
+    fn gather(plan: &Plan, assigned: &Assigned, cut: &CutLines) -> Self {
         let raw = plan
             .categories
             .values()
             .filter(|c| c.payment_account_id.is_none())
             .map(|c| {
                 (
-                    Some(c.id.as_str()),
-                    with_assigned(assigned, &c.id, |r: &mut Raw| &mut r.assigned),
+                    Some(c.id),
+                    with_assigned(assigned, c.id, |r: &mut Raw| &mut r.assigned),
                 )
             })
             .chain([(UNCATEGORIZED, BTreeMap::new())])
@@ -162,7 +163,7 @@ impl<'a> Lines<'a> {
         lines
     }
 
-    fn add(&mut self, plan: &Plan, cut: &CutLines<'a>, t: &'a Transaction) {
+    fn add(&mut self, plan: &Plan, cut: &CutLines, t: &Transaction) {
         // Accounts are numbered by creation order, the order credit
         // funding follows.
         let (ai, _, account) = plan
@@ -176,14 +177,14 @@ impl<'a> Lines<'a> {
         }
         let month = Month::of_date(&t.date);
         let parts = cut
-            .get(t.id.as_str())
+            .get(&t.id)
             .expect("an on-budget transaction has its parts (SPEC 20.1)");
-        if let Some(other_id) = &t.transfer_account_id
+        if let Some(other_id) = t.transfer_account_id
             && kind.is_credit()
         {
             let other = plan
                 .accounts
-                .get(other_id)
+                .get(&other_id)
                 .expect("a transfer's other account exists")
                 .kind;
             if other.is_cash() {
@@ -200,9 +201,8 @@ impl<'a> Lines<'a> {
                 // (SPEC 20.4): n is how much money in credit the two gained.
                 let other_half = t
                     .transfer_transaction_id
-                    .as_deref()
                     .expect("a transfer has its other half");
-                let n = parts[0].cash + cut[other_half][0].cash;
+                let n = parts[0].cash + cut[&other_half][0].cash;
                 if n > 0 {
                     add_to(&mut self.cash_advances, month, n);
                 } else if n < 0 {
@@ -210,7 +210,7 @@ impl<'a> Lines<'a> {
                 }
             }
         }
-        let mut line = |category: Key<'a>, part: Parts| {
+        let mut line = |category: Key, part: Parts| {
             if category == Some(READY_TO_ASSIGN) {
                 // Only the cash part is income; a credit part changes nothing
                 // (SPEC 20.2, 12.6).
@@ -225,17 +225,17 @@ impl<'a> Lines<'a> {
         };
         if !t.subtransactions.is_empty() {
             for (s, &part) in t.subtransactions.iter().zip(parts) {
-                line(Some(&s.category_id), part);
+                line(Some(s.category_id), part);
             }
         } else if t.category_id.is_some() || plan.is_uncategorized(t) {
-            line(t.category_id.as_deref(), parts[0]);
+            line(t.category_id, parts[0]);
         }
     }
 
     /// Settles each user category month by month, funding its credit
     /// spending from what it holds (SPEC 12.2, 12.3), and passes the
     /// funded amounts and refunds on to the payment categories (12.4).
-    fn settle(&mut self) -> HashMap<Key<'a>, BTreeMap<Month, Cell>> {
+    fn settle(&mut self) -> HashMap<Key, BTreeMap<Month, Cell>> {
         let mut cells = HashMap::new();
         for (&key, months) in &self.raw {
             let mut out = BTreeMap::new();
@@ -278,18 +278,18 @@ impl<'a> Budget<'a> {
 
         // Payment categories (SPEC 12.1, 12.4).
         for c in plan.categories.values() {
-            let Some(account_id) = &c.payment_account_id else {
+            let Some(account_id) = c.payment_account_id else {
                 continue;
             };
-            let mut map = with_assigned(&assigned, &c.id, |cell: &mut Cell| &mut cell.assigned);
+            let mut map = with_assigned(&assigned, c.id, |cell: &mut Cell| &mut cell.assigned);
             let ai = plan
                 .accounts
-                .get_index_of(account_id)
+                .get_index_of(&account_id)
                 .expect("a payment category's account exists");
             for (&m, &a) in lines.payment_activity.get(&ai).into_iter().flatten() {
                 map.entry(m).or_default().activity += a;
             }
-            cells.insert(Some(c.id.as_str()), map);
+            cells.insert(Some(c.id), map);
         }
 
         Self {
@@ -301,7 +301,7 @@ impl<'a> Budget<'a> {
     }
 
     /// A category's entry for `month` (SPEC 11.3 to 11.5, 12.1 to 12.3).
-    pub fn entry(&self, category_id: &str, month: Month) -> Entry {
+    pub fn entry(&self, category_id: CategoryId, month: Month) -> Entry {
         self.entry_of(Some(category_id), month)
     }
 
@@ -322,12 +322,12 @@ impl<'a> Budget<'a> {
         let target = key.and_then(|id| {
             self.plan
                 .categories
-                .get(id)
+                .get(&id)
                 .expect("entries are for the plan's categories")
                 .target_in(month)
         });
         Entry {
-            category_id: key.map(str::to_owned),
+            category_id: key,
             assigned: cell.assigned,
             activity: cell.activity,
             available,
@@ -380,9 +380,9 @@ impl<'a> Budget<'a> {
             .plan
             .groups
             .keys()
-            .flat_map(|g| self.plan.group_categories(g))
+            .flat_map(|&g| self.plan.group_categories(g))
         {
-            let e = self.entry(&c.id, month);
+            let e = self.entry(c.id, month);
             assigned += e.assigned;
             if c.payment_account_id.is_none() {
                 activity += e.activity;

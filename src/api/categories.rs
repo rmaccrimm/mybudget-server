@@ -9,15 +9,17 @@ use axum::{
 };
 
 use crate::AppState;
+use crate::api::{path_id, query_id};
 use crate::calendar::Month;
 use crate::error::ApiError;
 use crate::fields::{self, Body, Patch};
+use crate::ids::{CategoryId, GroupId};
 use crate::json::Json as JsonValue;
-use crate::model::{ById, Category, Goal, Group, Plan, Target, new_id};
+use crate::model::{ById, Category, Goal, Group, Plan, Target};
 
 /// A body's `group_id` must be one of the plan's own groups (SPEC 7.5, 7.6).
-fn own_group<'a>(plan: &'a Plan, id: &str) -> Result<&'a Group, ApiError> {
-    plan.groups.get(id).filter(|g| !g.internal).ok_or_else(|| {
+fn own_group(plan: &Plan, id: GroupId) -> Result<&Group, ApiError> {
+    plan.groups.get(&id).filter(|g| !g.internal).ok_or_else(|| {
         ApiError::bad_request("group_id must be one of the plan's own category groups")
     })
 }
@@ -47,14 +49,15 @@ pub async fn create_group(
     store.plan(&plan_id)?;
     let body = Body::parse(&body)?;
     let name = body.required("name", fields::name)?;
-    let group = Group {
-        id: new_id(),
-        name,
-        hidden: false,
-        internal: false,
-    };
     let view = store.change_plan(&plan_id, |plan| {
-        plan.groups.insert(group.id.clone(), group.clone());
+        let id: GroupId = plan.next_id();
+        let group = Group {
+            id,
+            name,
+            hidden: false,
+            internal: false,
+        };
+        plan.groups.insert(id, group.clone());
         plan.group_view(&group)
     })?;
     Ok((StatusCode::CREATED, Json(view)))
@@ -66,7 +69,8 @@ pub async fn get_group(
 ) -> Result<impl IntoResponse, ApiError> {
     let store = state.store();
     let plan = store.plan(&plan_id)?;
-    Ok(Json(plan.group_view(plan.groups.by_id(&group_id)?)))
+    let group_id: GroupId = path_id(&group_id)?;
+    Ok(Json(plan.group_view(plan.groups.by_id(group_id)?)))
 }
 
 pub async fn update_group(
@@ -76,7 +80,8 @@ pub async fn update_group(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
     let plan = store.plan(&plan_id)?;
-    let mut group = plan.groups.by_id(&group_id)?.clone();
+    let group_id: GroupId = path_id(&group_id)?;
+    let mut group = plan.groups.by_id(group_id)?.clone();
     let body = Body::parse(&body)?;
     let name = body.optional("name", fields::name)?;
     let hidden = body.optional("hidden", fields::boolean)?;
@@ -118,12 +123,13 @@ pub async fn delete_group(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
     let plan = store.plan(&plan_id)?;
-    if plan.groups.by_id(&group_id)?.internal {
+    let group_id: GroupId = path_id(&group_id)?;
+    if plan.groups.by_id(group_id)?.internal {
         return Err(ApiError::bad_request(
             "the Credit Card Payments group can't be deleted",
         ));
     }
-    if plan.group_categories(&group_id).next().is_some() {
+    if plan.group_categories(group_id).next().is_some() {
         return Err(ApiError::conflict("the group has categories"));
     }
     store.change_plan(&plan_id, |plan| plan.groups.shift_remove(&group_id))?;
@@ -140,23 +146,25 @@ pub async fn create(
     let mut store = state.store();
     let plan = store.plan(&plan_id)?;
     let body = Body::parse(&body)?;
-    let group = own_group(plan, &body.required("group_id", fields::string)?)?;
+    let group_id = own_group(plan, body.required("group_id", fields::id::<GroupId>)?)?.id;
     let name = body.required("name", fields::name)?;
     let note = body.nullable("note", fields::note)?.or_null();
-    let category = Category {
-        id: new_id(),
-        group_id: group.id.clone(),
-        name,
-        hidden: false,
-        note,
-        payment_account_id: None,
-        targets: Vec::new(),
-    };
-    store.change_plan(&plan_id, |plan| {
-        plan.categories
-            .insert(category.id.clone(), category.clone())
+    let view = store.change_plan(&plan_id, |plan| {
+        let id: CategoryId = plan.next_id();
+        let category = Category {
+            id,
+            group_id,
+            name,
+            hidden: false,
+            note,
+            payment_account_id: None,
+            targets: Vec::new(),
+        };
+        let view = category.view();
+        plan.categories.insert(id, category);
+        view
     })?;
-    Ok((StatusCode::CREATED, Json(category.view())))
+    Ok((StatusCode::CREATED, Json(view)))
 }
 
 pub async fn get(
@@ -164,9 +172,9 @@ pub async fn get(
     Path((plan_id, category_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let store = state.store();
-    Ok(Json(
-        store.plan(&plan_id)?.categories.by_id(&category_id)?.view(),
-    ))
+    let plan = store.plan(&plan_id)?;
+    let category_id: CategoryId = path_id(&category_id)?;
+    Ok(Json(plan.categories.by_id(category_id)?.view()))
 }
 
 /// A target in a request (SPEC 18.3). `start_month` defaults to
@@ -205,12 +213,13 @@ pub async fn update(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
     let plan = store.plan(&plan_id)?;
-    let mut category = plan.categories.by_id(&category_id)?.clone();
+    let category_id: CategoryId = path_id(&category_id)?;
+    let mut category = plan.categories.by_id(category_id)?.clone();
     let body = Body::parse(&body)?;
     let name = body.optional("name", fields::name)?;
     let note = body.nullable("note", fields::note)?;
     let hidden = body.optional("hidden", fields::boolean)?;
-    let group_id = body.optional("group_id", fields::string)?;
+    let group_id = body.optional("group_id", fields::id::<GroupId>)?;
     // Checked once the group it lands in is known (SPEC 7.9).
     let position = body.optional("position", |_, v| Ok(v))?;
     let this_month = Month::of_date(state.today());
@@ -227,7 +236,7 @@ pub async fn update(
     // Naming the category's own group doesn't move it.
     let moved = match group_id {
         Some(id) if id != category.group_id => {
-            category.group_id.clone_from(&own_group(plan, &id)?.id);
+            category.group_id = own_group(plan, id)?.id;
             true
         }
         _ => false,
@@ -235,7 +244,7 @@ pub async fn update(
     // The place counts among the other categories of the group it lands in
     // (SPEC 7.9).
     let others = plan
-        .group_categories(&category.group_id)
+        .group_categories(category.group_id)
         .filter(|c| c.id != category_id)
         .count();
     let place = position
@@ -272,7 +281,12 @@ pub async fn update(
 /// `reassign_to` must name one of the plan's user categories other than the
 /// one being deleted (SPEC 13.2). Ready to Assign isn't in the plan's
 /// categories, so it fails the lookup.
-fn reassign_target(plan: &Plan, deleted_id: &str, id: String) -> Result<String, ApiError> {
+fn reassign_target(
+    plan: &Plan,
+    deleted_id: CategoryId,
+    text: &str,
+) -> Result<CategoryId, ApiError> {
+    let id = query_id::<CategoryId>("reassign_to", text)?;
     match plan.categories.get(&id) {
         Some(c) if c.payment_account_id.is_none() && c.id != deleted_id => Ok(id),
         _ => Err(ApiError::bad_request(
@@ -288,10 +302,11 @@ pub async fn delete(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
     let plan = store.plan(&plan_id)?;
+    let category_id: CategoryId = path_id(&category_id)?;
     // A payment category goes only with its account (SPEC 13.1).
     if plan
         .categories
-        .by_id(&category_id)?
+        .by_id(category_id)?
         .payment_account_id
         .is_some()
     {
@@ -300,13 +315,13 @@ pub async fn delete(
     // Every value is checked, and the last counts (SPEC 3.5).
     let mut reassign_to = None;
     for (_, id) in query.into_iter().filter(|(key, _)| key == "reassign_to") {
-        reassign_to = Some(reassign_target(plan, &category_id, id)?);
+        reassign_to = Some(reassign_target(plan, category_id, &id)?);
     }
-    if reassign_to.is_none() && plan.category_in_use(&category_id) {
+    if reassign_to.is_none() && plan.category_in_use(category_id) {
         return Err(ApiError::conflict("category is in use"));
     }
     store.change_plan(&plan_id, |plan| {
-        plan.delete_category(&category_id, reassign_to.as_deref());
+        plan.delete_category(category_id, reassign_to);
     })?;
     Ok(StatusCode::NO_CONTENT)
 }

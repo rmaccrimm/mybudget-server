@@ -8,15 +8,16 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
+use indexmap::IndexMap;
 
 use crate::error::ApiError;
-use crate::model::{ById, Plan, Table};
+use crate::model::Plan;
 use crate::persistence::{PlanFiles, SkippedFile};
 
 #[derive(Default)]
 pub struct Store {
-    /// Oldest first (SPEC 4.2).
-    plans: Table<Plan>,
+    /// By plan id, oldest first (SPEC 4.2).
+    plans: IndexMap<String, Plan>,
     /// Where each plan is saved. Without a data directory there's nowhere,
     /// and plans live only in memory (SPEC 15).
     files: Option<PlanFiles>,
@@ -57,7 +58,7 @@ impl Store {
     }
 
     pub fn plan(&self, id: &str) -> Result<&Plan, ApiError> {
-        self.plans.by_id(id)
+        self.plans.get(id).ok_or_else(ApiError::not_found)
     }
 
     /// A creation time later than every plan's, so the order plans are
@@ -91,7 +92,7 @@ impl Store {
         id: &str,
         change: impl FnOnce(&mut Plan) -> R,
     ) -> Result<R, ApiError> {
-        let plan = self.plans.by_id_mut(id)?;
+        let plan = self.plans.get_mut(id).ok_or_else(ApiError::not_found)?;
         let Some(files) = &mut self.files else {
             return Ok(change(plan));
         };
@@ -103,7 +104,7 @@ impl Store {
     }
 
     pub fn delete_plan(&mut self, id: &str) -> Result<(), ApiError> {
-        self.plans.by_id(id)?;
+        self.plan(id)?;
         if let Some(files) = &mut self.files {
             files.delete(id).map_err(|e| unsaved(id, e))?;
         }

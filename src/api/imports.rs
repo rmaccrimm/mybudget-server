@@ -15,6 +15,7 @@ use serde::Serialize;
 use crate::AppState;
 use crate::error::ApiError;
 use crate::fields::{self, Body};
+use crate::ids::{AccountId, PendingImportId, TransactionId};
 use crate::import::{
     Duplicate, ImportOptions, Outcome, StatementRequest, StatementResult, fingerprint, import_ids,
 };
@@ -52,7 +53,7 @@ struct Input {
     /// The file's fingerprint (SPEC 19.4).
     sha256: String,
     /// The pending import the file is, which an import deletes (SPEC 19.3).
-    pending_import_id: Option<String>,
+    pending_import_id: Option<PendingImportId>,
 }
 
 /// The file 17.1 names: `file`, or the file of one of the plan's pending
@@ -60,7 +61,7 @@ struct Input {
 fn read_input(plan: &Plan, body: &Body) -> Result<Input, ApiError> {
     match (
         body.optional("file", file)?,
-        body.optional("pending_import_id", fields::string)?,
+        body.optional("pending_import_id", fields::id::<PendingImportId>)?,
     ) {
         (Some(file), None) => Ok(Input {
             statements: file.statements,
@@ -68,7 +69,7 @@ fn read_input(plan: &Plan, body: &Body) -> Result<Input, ApiError> {
             pending_import_id: None,
         }),
         (None, Some(id)) => {
-            let pending = plan.pending_imports.referenced("pending_import_id", &id)?;
+            let pending = plan.pending_imports.referenced("pending_import_id", id)?;
             // It was read as OFX when it was added (SPEC 19.1).
             let statements = ofx::read(&pending.file)
                 .expect("a pending import's file was read as OFX when it was added");
@@ -98,8 +99,8 @@ fn statement_request(
         return Ok(None);
     }
     let entry = Body::object(field, v)?;
-    let account_id = entry.required("account_id", fields::string)?;
-    plan.accounts.referenced("account_id", &account_id)?;
+    let account_id = entry.required("account_id", fields::id::<AccountId>)?;
+    plan.accounts.referenced("account_id", account_id)?;
     Ok(Some(StatementRequest {
         options: ImportOptions {
             account_id,
@@ -155,7 +156,7 @@ struct Preview<'a> {
 struct StatementPreview<'a> {
     #[serde(flatten)]
     statement: &'a Statement,
-    account_id: Option<&'a str>,
+    account_id: Option<AccountId>,
     swap_payee_memo: bool,
     invert_amounts: bool,
     transactions: Vec<TransactionPreview<'a>>,
@@ -173,15 +174,15 @@ struct TransactionPreview<'a> {
 #[derive(Serialize)]
 struct OutcomePreview {
     status: &'static str,
-    transaction_id: Option<String>,
+    transaction_id: Option<TransactionId>,
 }
 
 impl OutcomePreview {
     fn of(outcome: &Outcome) -> Self {
         let (status, transaction_id) = match outcome {
             Outcome::Imported(_) => ("new", None),
-            Outcome::Matched(id) => ("matched", Some(id.clone())),
-            Outcome::Duplicate(duplicate) => ("duplicate", duplicate.transaction_id.clone()),
+            Outcome::Matched(id) => ("matched", Some(*id)),
+            Outcome::Duplicate(duplicate) => ("duplicate", duplicate.transaction_id),
             Outcome::BeforeStart(_) => ("before_start", None),
         };
         Self {
@@ -198,7 +199,7 @@ impl<'a> StatementPreview<'a> {
         let remembered = plan.remembered(statement);
         Self {
             statement,
-            account_id: remembered.map(|o| o.account_id.as_str()),
+            account_id: remembered.map(|o| o.account_id),
             swap_payee_memo: remembered.is_some_and(|o| o.swap_payee_memo),
             invert_amounts: remembered.is_some_and(|o| o.invert_amounts),
             transactions: import_ids(statement)
@@ -257,7 +258,7 @@ struct Imported {
 /// What importing a statement did (SPEC 17.7).
 #[derive(Serialize)]
 struct StatementImported {
-    account_id: String,
+    account_id: AccountId,
     imported: Vec<Transaction>,
     matched: Vec<Transaction>,
     duplicates: Vec<Duplicate>,
@@ -313,8 +314,8 @@ pub async fn import(
         // Every import that succeeds records its file (SPEC 19.4), and a
         // pending import given is deleted (SPEC 19.3).
         plan.fingerprints.insert(sha256);
-        if let Some(id) = &pending_import_id {
-            plan.pending_imports.shift_remove(id);
+        if let Some(id) = pending_import_id {
+            plan.pending_imports.shift_remove(&id);
         }
         let plan: &Plan = plan;
         Imported {

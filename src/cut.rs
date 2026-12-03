@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use crate::ids::{AccountId, TransactionId};
 use crate::model::{AccountType, Plan, Transaction};
 
 /// A line's two parts (SPEC 20.1), which add up to its amount. A line in a
@@ -18,17 +19,17 @@ pub struct Parts {
 /// The parts of every transaction in an on-budget account, by transaction id:
 /// one entry for a transaction, and one per subtransaction in order for a
 /// split (SPEC 10.3). Tracking accounts' transactions have none.
-pub type CutLines<'a> = HashMap<&'a str, Vec<Parts>>;
+pub type CutLines = HashMap<TransactionId, Vec<Parts>>;
 
 /// Cuts the lines of every credit account (SPEC 20.1). Transactions are taken
 /// by date, and within a date in the order they were made (SPEC 8.5), so the
 /// running balances follow the order the plan's lines are listed in.
-pub fn cut_lines(plan: &Plan) -> CutLines<'_> {
+pub fn cut_lines(plan: &Plan) -> CutLines {
     // A stable sort keeps a date's transactions in the order they were made.
     let mut by_date: Vec<&Transaction> = plan.transactions.values().collect();
     by_date.sort_by(|a, b| a.date.cmp(&b.date));
 
-    let mut balances: HashMap<&str, i64> = HashMap::new();
+    let mut balances: HashMap<AccountId, i64> = HashMap::new();
     let mut lines = CutLines::new();
     for t in by_date {
         let kind = plan
@@ -39,7 +40,7 @@ pub fn cut_lines(plan: &Plan) -> CutLines<'_> {
         if !kind.on_budget() {
             continue;
         }
-        let balance = balances.entry(t.account_id.as_str()).or_insert(0);
+        let balance = balances.entry(t.account_id).or_insert(0);
         let parts = if t.subtransactions.is_empty() {
             vec![cut(kind, balance, t.amount)]
         } else {
@@ -48,7 +49,7 @@ pub fn cut_lines(plan: &Plan) -> CutLines<'_> {
                 .map(|s| cut(kind, balance, s.amount))
                 .collect()
         };
-        lines.insert(t.id.as_str(), parts);
+        lines.insert(t.id, parts);
     }
     lines
 }

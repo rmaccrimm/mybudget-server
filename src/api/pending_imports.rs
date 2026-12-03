@@ -9,11 +9,12 @@ use axum::{
 };
 
 use crate::AppState;
-use crate::api::imports;
+use crate::api::{imports, path_id};
 use crate::error::ApiError;
 use crate::fields::{self, Body};
+use crate::ids::{AccountId, PendingImportId};
 use crate::json::Json as JsonValue;
-use crate::model::{ById, PendingImport, new_id};
+use crate::model::{ById, PendingImport};
 use crate::ofx;
 
 /// Longest file name, in Unicode scalar values (SPEC 19.1).
@@ -34,7 +35,8 @@ pub async fn get(
 ) -> Result<Response, ApiError> {
     let store = state.store();
     let plan = store.plan(&plan_id)?;
-    Ok(Json(plan.pending_imports.by_id(&pending_id)?).into_response())
+    let pending_id: PendingImportId = path_id(&pending_id)?;
+    Ok(Json(plan.pending_imports.by_id(pending_id)?).into_response())
 }
 
 pub async fn create(
@@ -47,8 +49,10 @@ pub async fn create(
     let body = Body::parse(&body)?;
     let file = body.required("file", imports::file)?;
     let file_name = body.required("file_name", file_name)?;
-    let account_id = body.nullable("account_id", fields::string)?.or_null();
-    if let Some(id) = &account_id {
+    let account_id = body
+        .nullable("account_id", fields::id::<AccountId>)?
+        .or_null();
+    if let Some(id) = account_id {
         plan.accounts.referenced("account_id", id)?;
     }
     // A file the plan has had is refused, and nothing is added (SPEC 19.1).
@@ -56,17 +60,21 @@ pub async fn create(
         return Err(ApiError::conflict("this plan has already had this file"));
     }
 
-    let pending = PendingImport {
-        id: new_id(),
-        file_name,
-        account_id,
-        received: state.today().to_owned(),
-        transaction_count: ofx::transaction_count(&file.statements),
-        sha256: file.sha256,
-        file: file.bytes,
-    };
-    let id = pending.id.clone();
-    store.change_plan(&plan_id, |plan| plan.add_pending_import(pending))?;
+    let transaction_count = ofx::transaction_count(&file.statements);
+    let received = state.today().to_owned();
+    let id = store.change_plan(&plan_id, |plan| {
+        let id: PendingImportId = plan.next_id();
+        plan.add_pending_import(PendingImport {
+            id,
+            file_name,
+            account_id,
+            received,
+            transaction_count,
+            sha256: file.sha256,
+            file: file.bytes,
+        });
+        id
+    })?;
     // Answered with what the plan now holds (SPEC 19.1). The change is saved,
     // so from here on nothing can fail (SPEC 3.11).
     let added = store
@@ -85,7 +93,8 @@ pub async fn dismiss(
     Path((plan_id, pending_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let mut store = state.store();
-    store.plan(&plan_id)?.pending_imports.by_id(&pending_id)?;
+    let pending_id: PendingImportId = path_id(&pending_id)?;
+    store.plan(&plan_id)?.pending_imports.by_id(pending_id)?;
     store.change_plan(&plan_id, |plan| {
         plan.pending_imports.shift_remove(&pending_id)
     })?;

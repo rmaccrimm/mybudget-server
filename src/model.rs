@@ -1,7 +1,10 @@
 //! The data the server keeps, and its JSON views.
 //!
-//! Every collection is a [`Table`]: an `IndexMap` from id to object, oldest
-//! first. `shift_remove` keeps that order when something is deleted.
+//! Every collection is a [`Table`]: an `IndexMap` from id to object, in list
+//! order. `shift_remove` keeps that order when something is deleted. Ids are
+//! held as numbers (see [`crate::ids`]), and each kind hands its own out in
+//! turn ([`Plan::next_id`]), so an object's id and the order of its table
+//! agree: a table kept by id lists its objects in the order they were made.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -10,14 +13,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::calendar::Month;
 use crate::error::ApiError;
+use crate::ids::{
+    AccountId, AssignmentId, CREDIT_CARD_PAYMENTS_GROUP, CategoryId, GroupId, Id, PayeeId,
+    PendingImportId, READY_TO_ASSIGN, TransactionId,
+};
 use crate::import::{ImportOptions, StatementKey};
 
-/// The category id of Inflow: Ready to Assign (SPEC 7.7). Generated ids
-/// always contain a `-`, so none equals it.
-pub const READY_TO_ASSIGN: &str = "ready_to_assign";
-/// The group Ready to Assign is in, Inflow, which no group lists (SPEC 7.7).
-/// Generated ids always contain a `-`, so none equals it.
-pub const INFLOW_GROUP: &str = "inflow";
 /// The payee of starting balance transactions (SPEC 5.3).
 pub const STARTING_BALANCE_PAYEE: &str = "Starting Balance";
 /// The payee of reconciliation adjustments (SPEC 14.2).
@@ -29,21 +30,35 @@ pub fn transfer_payee_name(account_name: &str) -> String {
     format!("Transfer : {account_name}")
 }
 
-/// A new id: a random version 4 UUID in lowercase with hyphens, so ids made
-/// by different servers don't collide (SPEC 3.5).
-pub fn new_id() -> String {
+/// A new plan's id: a random version 4 UUID in lowercase with hyphens, so ids
+/// made by different servers don't collide (SPEC 3.5).
+pub fn new_plan_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Objects by id, oldest first.
-pub type Table<T> = IndexMap<String, T>;
+/// An object that is kept by its id.
+pub trait Keyed {
+    type Key: Id;
+    fn key(&self) -> Self::Key;
+}
+
+/// Objects by id, in list order.
+pub type Table<T> = IndexMap<<T as Keyed>::Key, T>;
+
+/// The next number each kind of object gets, by the table the kind is kept in
+/// (SPEC 3.5). Missing kinds start at [`Id::FIRST`].
+pub type NextNumbers = HashMap<String, i64>;
 
 /// The index in `table` where an object goes to be at `place` among the
 /// objects `is_peer` accepts (SPEC 7.9, 7.10): before the peer at `place`,
 /// or after the last peer when there is none at `place` (`place` is `None`,
 /// or past the peers), or at the end when there are no peers. The object
 /// itself must already be out of `table`.
-fn place_index<T>(table: &Table<T>, place: Option<usize>, is_peer: impl Fn(&T) -> bool) -> usize {
+fn place_index<T: Keyed>(
+    table: &Table<T>,
+    place: Option<usize>,
+    is_peer: impl Fn(&T) -> bool,
+) -> usize {
     let peers: Vec<usize> = table
         .values()
         .enumerate()
@@ -58,25 +73,20 @@ fn place_index<T>(table: &Table<T>, place: Option<usize>, is_peer: impl Fn(&T) -
 
 /// Looking up an object named in the path, which is 404 if it doesn't exist
 /// (SPEC 3.4).
-pub trait ById<T> {
-    fn by_id(&self, id: &str) -> Result<&T, ApiError>;
-    fn by_id_mut(&mut self, id: &str) -> Result<&mut T, ApiError>;
+pub trait ById<T: Keyed> {
+    fn by_id(&self, id: T::Key) -> Result<&T, ApiError>;
     /// Looking up an object a body field names, which is 400 if it doesn't
     /// exist (SPEC 3.4).
-    fn referenced(&self, field: &str, id: &str) -> Result<&T, ApiError>;
+    fn referenced(&self, field: &str, id: T::Key) -> Result<&T, ApiError>;
 }
 
-impl<T> ById<T> for Table<T> {
-    fn by_id(&self, id: &str) -> Result<&T, ApiError> {
-        self.get(id).ok_or_else(ApiError::not_found)
+impl<T: Keyed> ById<T> for Table<T> {
+    fn by_id(&self, id: T::Key) -> Result<&T, ApiError> {
+        self.get(&id).ok_or_else(ApiError::not_found)
     }
 
-    fn by_id_mut(&mut self, id: &str) -> Result<&mut T, ApiError> {
-        self.get_mut(id).ok_or_else(ApiError::not_found)
-    }
-
-    fn referenced(&self, field: &str, id: &str) -> Result<&T, ApiError> {
-        self.get(id).ok_or_else(|| {
+    fn referenced(&self, field: &str, id: T::Key) -> Result<&T, ApiError> {
+        self.get(&id).ok_or_else(|| {
             ApiError::bad_request(format!("{field} doesn't name anything in the plan"))
         })
     }
@@ -116,14 +126,21 @@ impl AccountType {
 
 #[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct Account {
-    pub id: String,
+    pub id: AccountId,
     pub name: String,
     #[serde(rename = "type")]
     pub kind: AccountType,
     pub closed: bool,
     pub note: Option<String>,
-    pub transfer_payee_id: String,
-    pub payment_category_id: Option<String>,
+    pub transfer_payee_id: PayeeId,
+    pub payment_category_id: Option<CategoryId>,
+}
+
+impl Keyed for Account {
+    type Key = AccountId;
+    fn key(&self) -> AccountId {
+        self.id
+    }
 }
 
 /// An account's balances (SPEC 5.4).
@@ -146,9 +163,9 @@ pub struct AccountView {
 
 #[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct Payee {
-    pub id: String,
+    pub id: PayeeId,
     pub name: String,
-    pub transfer_account_id: Option<String>,
+    pub transfer_account_id: Option<AccountId>,
 }
 
 impl Payee {
@@ -157,13 +174,27 @@ impl Payee {
     }
 }
 
+impl Keyed for Payee {
+    type Key = PayeeId;
+    fn key(&self) -> PayeeId {
+        self.id
+    }
+}
+
 /// A category group. Its categories are the ones whose `group_id` names it.
 #[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct Group {
-    pub id: String,
+    pub id: GroupId,
     pub name: String,
     pub hidden: bool,
     pub internal: bool,
+}
+
+impl Keyed for Group {
+    type Key = GroupId;
+    fn key(&self) -> GroupId {
+        self.id
+    }
 }
 
 /// A group as the API shows it, with its categories (SPEC 7.1).
@@ -176,16 +207,23 @@ pub struct GroupView {
 
 #[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct Category {
-    pub id: String,
-    pub group_id: String,
+    pub id: CategoryId,
+    pub group_id: GroupId,
     pub name: String,
     pub hidden: bool,
     pub note: Option<String>,
-    pub payment_account_id: Option<String>,
+    pub payment_account_id: Option<AccountId>,
     /// Every target it has had and still keeps, by `start_month`, none of
     /// them applying to the same month (SPEC 18.4).
     #[serde(skip)]
     pub targets: Vec<Target>,
+}
+
+impl Keyed for Category {
+    type Key = CategoryId;
+    fn key(&self) -> CategoryId {
+        self.id
+    }
 }
 
 /// A category as the API shows it, with its current target (SPEC 18.3).
@@ -297,15 +335,22 @@ impl Target {
 pub struct Assignment {
     /// Only for keeping it in a plan file.
     #[serde(skip)]
-    pub id: String,
+    pub id: AssignmentId,
     #[serde(skip)]
-    pub category_id: String,
+    pub category_id: CategoryId,
     #[serde(skip)]
     pub month: Month,
     /// The date it was made.
     pub date: String,
     /// What it adds to `assigned`, positive or negative.
     pub amount: i64,
+}
+
+impl Keyed for Assignment {
+    type Key = AssignmentId;
+    fn key(&self) -> AssignmentId {
+        self.id
+    }
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -345,29 +390,84 @@ pub enum FlagColor {
 #[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct Subtransaction {
     pub amount: i64,
-    pub category_id: String,
+    pub category_id: CategoryId,
     pub memo: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Debug, Default, Serialize)]
+#[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct Transaction {
-    pub id: String,
-    pub account_id: String,
+    pub id: TransactionId,
+    pub account_id: AccountId,
     pub date: String,
     pub amount: i64,
-    pub payee_id: Option<String>,
-    pub category_id: Option<String>,
+    pub payee_id: Option<PayeeId>,
+    pub category_id: Option<CategoryId>,
     pub memo: Option<String>,
     pub cleared: Cleared,
     pub approved: bool,
     pub flag_color: Option<FlagColor>,
     /// For a transfer, the other half's account and id (SPEC 9.1).
-    pub transfer_account_id: Option<String>,
-    pub transfer_transaction_id: Option<String>,
+    pub transfer_account_id: Option<AccountId>,
+    pub transfer_transaction_id: Option<TransactionId>,
     /// In the order given; empty unless it's a split (SPEC 10).
     pub subtransactions: Vec<Subtransaction>,
     /// The bank transaction it was imported from or matched to (SPEC 17.9).
     pub import: Option<Import>,
+}
+
+impl Transaction {
+    /// A transaction with no date, amount or links: the fields a caller sets
+    /// are the ones it has.
+    pub fn new(id: TransactionId, account_id: AccountId) -> Self {
+        Self {
+            id,
+            account_id,
+            date: String::new(),
+            amount: 0,
+            payee_id: None,
+            category_id: None,
+            memo: None,
+            cleared: Cleared::Uncleared,
+            approved: false,
+            flag_color: None,
+            transfer_account_id: None,
+            transfer_transaction_id: None,
+            subtransactions: Vec::new(),
+            import: None,
+        }
+    }
+
+    /// Whether the transaction or one of its subtransactions has the
+    /// category (SPEC 8.5, 13.2).
+    pub fn has_category(&self, category_id: CategoryId) -> bool {
+        self.category_id == Some(category_id)
+            || self
+                .subtransactions
+                .iter()
+                .any(|s| s.category_id == category_id)
+    }
+
+    /// Moves the transaction and its subtransactions from category `from`
+    /// to `to`, changing nothing else (SPEC 13.3).
+    fn recategorize(&mut self, from: CategoryId, to: CategoryId) {
+        if self.category_id == Some(from) {
+            self.category_id = Some(to);
+        }
+        for s in self
+            .subtransactions
+            .iter_mut()
+            .filter(|s| s.category_id == from)
+        {
+            s.category_id = to;
+        }
+    }
+}
+
+impl Keyed for Transaction {
+    type Key = TransactionId;
+    fn key(&self) -> TransactionId {
+        self.id
+    }
 }
 
 /// A bank transaction's data, after its statement's options (SPEC 17.8).
@@ -391,41 +491,14 @@ pub struct Import {
     pub matched: bool,
 }
 
-impl Transaction {
-    /// Whether the transaction or one of its subtransactions has the
-    /// category (SPEC 8.5, 13.2).
-    pub fn has_category(&self, category_id: &str) -> bool {
-        self.category_id.as_deref() == Some(category_id)
-            || self
-                .subtransactions
-                .iter()
-                .any(|s| s.category_id == category_id)
-    }
-
-    /// Moves the transaction and its subtransactions from category `from`
-    /// to `to`, changing nothing else (SPEC 13.3).
-    fn recategorize(&mut self, from: &str, to: &str) {
-        if self.category_id.as_deref() == Some(from) {
-            self.category_id = Some(to.to_owned());
-        }
-        for s in self
-            .subtransactions
-            .iter_mut()
-            .filter(|s| s.category_id == from)
-        {
-            to.clone_into(&mut s.category_id);
-        }
-    }
-}
-
 /// A file handed over to be imported later (SPEC 19.1). Its file is kept for
 /// previews and imports, but isn't shown.
 #[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct PendingImport {
-    pub id: String,
+    pub id: PendingImportId,
     pub file_name: String,
     /// The account the file was meant for, if any (SPEC 19.5).
-    pub account_id: Option<String>,
+    pub account_id: Option<AccountId>,
     /// The date it was added (SPEC 18.1).
     pub received: String,
     /// The file's fingerprint (SPEC 19.4).
@@ -434,6 +507,13 @@ pub struct PendingImport {
     pub transaction_count: i64,
     #[serde(skip)]
     pub file: Vec<u8>,
+}
+
+impl Keyed for PendingImport {
+    type Key = PendingImportId;
+    fn key(&self) -> PendingImportId {
+        self.id
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -449,7 +529,7 @@ pub struct PlanInfo {
 
 /// Each category's assigned amounts by month (SPEC 11.2); a month missing
 /// from a category's map has 0 assigned.
-pub type Assigned<'a> = HashMap<&'a str, BTreeMap<Month, i64>>;
+pub type Assigned = HashMap<CategoryId, BTreeMap<Month, i64>>;
 
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -470,35 +550,38 @@ pub struct Plan {
     pub transactions: Table<Transaction>,
     /// Every category's assignments, in the order they were made (SPEC 18.2).
     pub assignments: Table<Assignment>,
-    /// The import ids each account has had, by account id (SPEC 17.9).
-    pub import_ids: HashMap<String, BTreeSet<String>>,
+    /// The import ids each account has had (SPEC 17.9).
+    pub import_ids: HashMap<AccountId, BTreeSet<String>>,
     /// What the last import of each statement used (SPEC 17.13).
     pub import_options: HashMap<StatementKey, ImportOptions>,
     /// The files handed over to be imported later, oldest first (SPEC 19.1).
     pub pending_imports: Table<PendingImport>,
     /// The fingerprint of every file the plan has had (SPEC 19.4).
     pub fingerprints: BTreeSet<String>,
+    /// The number each kind of object gets next (SPEC 3.5).
+    pub next_numbers: NextNumbers,
 }
 
 impl Plan {
     pub fn new(name: String, currency_code: String, created_at: i64) -> Self {
-        let id = new_id();
+        // Credit Card Payments is one of the fixed rows every plan file has
+        // from its version 6 migration (SPEC 7.1, 15.14), so it isn't made here.
         let internal = Group {
-            id: new_id(),
+            id: CREDIT_CARD_PAYMENTS_GROUP,
             name: CREDIT_CARD_PAYMENTS.into(),
             hidden: false,
             internal: true,
         };
         Self {
             info: PlanInfo {
-                id,
+                id: new_plan_id(),
                 name,
                 currency_code,
             },
             created_at,
             accounts: Table::new(),
             payees: Table::new(),
-            groups: Table::from([(internal.id.clone(), internal)]),
+            groups: Table::from([(internal.id, internal)]),
             categories: Table::new(),
             transactions: Table::new(),
             assignments: Table::new(),
@@ -506,13 +589,27 @@ impl Plan {
             import_options: HashMap::new(),
             pending_imports: Table::new(),
             fingerprints: BTreeSet::new(),
+            next_numbers: NextNumbers::new(),
         }
+    }
+
+    /// A new id of kind `I`, the number after the last one the plan handed
+    /// out of that kind (SPEC 3.5). Ids are handed out in the order objects are
+    /// added to their table, so the table's order is the order of the ids.
+    pub fn next_id<I: Id>(&mut self) -> I {
+        let next = self
+            .next_numbers
+            .entry(I::TABLE.to_owned())
+            .or_insert(I::FIRST);
+        let id = I::from_number(*next);
+        *next += 1;
+        id
     }
 
     // --- accounts ---------------------------------------------------------
 
     /// An account's balances (SPEC 5.4).
-    pub fn balances(&self, account_id: &str) -> Balances {
+    pub fn balances(&self, account_id: AccountId) -> Balances {
         let mut b = Balances::default();
         for t in self
             .transactions
@@ -528,10 +625,10 @@ impl Plan {
         b
     }
 
-    pub fn account_view(&self, account_id: &str) -> AccountView {
+    pub fn account_view(&self, account_id: AccountId) -> AccountView {
         let account = self
             .accounts
-            .get(account_id)
+            .get(&account_id)
             .expect("the caller found the account");
         AccountView {
             account: account.clone(),
@@ -550,40 +647,35 @@ impl Plan {
         kind: AccountType,
         note: Option<String>,
         starting: Option<(i64, String)>,
-    ) -> String {
-        let account_id = new_id();
-        let transfer_payee_id = new_id();
+    ) -> AccountId {
+        let account_id: AccountId = self.next_id();
+        let transfer_payee_id: PayeeId = self.next_id();
         self.payees.insert(
-            transfer_payee_id.clone(),
+            transfer_payee_id,
             Payee {
-                id: transfer_payee_id.clone(),
+                id: transfer_payee_id,
                 name: transfer_payee_name(&name),
-                transfer_account_id: Some(account_id.clone()),
+                transfer_account_id: Some(account_id),
             },
         );
         let payment_category_id = kind.is_credit().then(|| {
-            let (group_id, group) = self
-                .groups
-                .first()
-                .expect("every plan has the internal group");
-            debug_assert!(group.internal);
+            let id: CategoryId = self.next_id();
             let category = Category {
-                id: new_id(),
-                group_id: group_id.clone(),
+                id,
+                group_id: CREDIT_CARD_PAYMENTS_GROUP,
                 name: name.clone(),
                 hidden: false,
                 note: None,
-                payment_account_id: Some(account_id.clone()),
+                payment_account_id: Some(account_id),
                 targets: Vec::new(),
             };
-            let id = category.id.clone();
-            self.categories.insert(id.clone(), category);
+            self.categories.insert(id, category);
             id
         });
         self.accounts.insert(
-            account_id.clone(),
+            account_id,
             Account {
-                id: account_id.clone(),
+                id: account_id,
                 name,
                 kind,
                 closed: false,
@@ -594,7 +686,7 @@ impl Plan {
         );
         if let Some((amount, date)) = starting.filter(|(amount, _)| *amount != 0) {
             self.add_balance_transaction(
-                &account_id,
+                account_id,
                 kind,
                 date,
                 amount,
@@ -613,45 +705,44 @@ impl Plan {
     /// Returns its id.
     fn add_balance_transaction(
         &mut self,
-        account_id: &str,
+        account_id: AccountId,
         kind: AccountType,
         date: String,
         amount: i64,
         payee_name: &str,
         cleared: Cleared,
-    ) -> String {
+    ) -> TransactionId {
+        let payee_id = self.payee_by_name(payee_name);
+        let id: TransactionId = self.next_id();
         let transaction = Transaction {
-            id: new_id(),
-            account_id: account_id.to_owned(),
             date,
             amount,
-            payee_id: Some(self.payee_by_name(payee_name)),
-            category_id: kind.on_budget().then(|| READY_TO_ASSIGN.to_owned()),
+            payee_id: Some(payee_id),
+            category_id: kind.on_budget().then_some(READY_TO_ASSIGN),
             cleared,
             approved: true,
-            ..Default::default()
+            ..Transaction::new(id, account_id)
         };
-        let id = transaction.id.clone();
-        self.transactions.insert(id.clone(), transaction);
+        self.transactions.insert(id, transaction);
         id
     }
 
     /// Renames an account, its transfer payee and its payment category
     /// (SPEC 5.7).
-    pub fn rename_account(&mut self, account_id: &str, name: String) {
+    pub fn rename_account(&mut self, account_id: AccountId, name: String) {
         let account = self
             .accounts
-            .get_mut(account_id)
+            .get_mut(&account_id)
             .expect("the caller found the account");
         let payee = self
             .payees
             .get_mut(&account.transfer_payee_id)
             .expect("an account's transfer payee exists");
         payee.name = transfer_payee_name(&name);
-        if let Some(category_id) = &account.payment_category_id {
+        if let Some(category_id) = account.payment_category_id {
             let category = self
                 .categories
-                .get_mut(category_id)
+                .get_mut(&category_id)
                 .expect("an account's payment category exists");
             category.name.clone_from(&name);
         }
@@ -662,10 +753,15 @@ impl Plan {
     /// `adjustment` milliunits dated `date` unless it's 0, then marks every
     /// cleared transaction in the account reconciled. The caller checks the
     /// adjustment is an amount (SPEC 3.7). Returns the adjustment's id.
-    pub fn reconcile(&mut self, account_id: &str, adjustment: i64, date: String) -> Option<String> {
+    pub fn reconcile(
+        &mut self,
+        account_id: AccountId,
+        adjustment: i64,
+        date: String,
+    ) -> Option<TransactionId> {
         let kind = self
             .accounts
-            .get(account_id)
+            .get(&account_id)
             .expect("the caller found the account")
             .kind;
         let adjustment_id = (adjustment != 0).then(|| {
@@ -688,7 +784,7 @@ impl Plan {
         adjustment_id
     }
 
-    pub fn account_has_transactions(&self, account_id: &str) -> bool {
+    pub fn account_has_transactions(&self, account_id: AccountId) -> bool {
         self.transactions
             .values()
             .any(|t| t.account_id == account_id)
@@ -697,19 +793,19 @@ impl Plan {
     /// Deletes an account, its transfer payee and its payment category
     /// (SPEC 5.9), and what imports kept about it (SPEC 17.6, 17.9). The
     /// caller checks it has no transactions.
-    pub fn delete_account(&mut self, account_id: &str) {
+    pub fn delete_account(&mut self, account_id: AccountId) {
         let account = self
             .accounts
-            .shift_remove(account_id)
+            .shift_remove(&account_id)
             .expect("the caller found the account");
         self.payees.shift_remove(&account.transfer_payee_id);
-        self.import_ids.remove(account_id);
+        self.import_ids.remove(&account_id);
         self.import_options
             .retain(|_, options| options.account_id != account_id);
         // Pending imports that named the account keep their files, without one
         // (SPEC 19.5).
         for pending in self.pending_imports.values_mut() {
-            if pending.account_id.as_deref() == Some(account_id) {
+            if pending.account_id == Some(account_id) {
                 pending.account_id = None;
             }
         }
@@ -726,7 +822,7 @@ impl Plan {
     /// had it.
     pub fn add_pending_import(&mut self, pending: PendingImport) {
         self.fingerprints.insert(pending.sha256.clone());
-        self.pending_imports.insert(pending.id.clone(), pending);
+        self.pending_imports.insert(pending.id, pending);
     }
 
     // --- payees -----------------------------------------------------------
@@ -740,15 +836,15 @@ impl Plan {
 
     /// Finds the payee, not a transfer payee, named exactly `name`, creating
     /// it if there is none (SPEC 6.5). Returns its id.
-    pub fn payee_by_name(&mut self, name: &str) -> String {
+    pub fn payee_by_name(&mut self, name: &str) -> PayeeId {
         if let Some(p) = self.find_payee_by_name(name) {
-            return p.id.clone();
+            return p.id;
         }
-        let id = new_id();
+        let id: PayeeId = self.next_id();
         self.payees.insert(
-            id.clone(),
+            id,
             Payee {
-                id: id.clone(),
+                id,
                 name: name.to_owned(),
                 transfer_account_id: None,
             },
@@ -756,16 +852,16 @@ impl Plan {
         id
     }
 
-    pub fn payee_in_use(&self, payee_id: &str) -> bool {
+    pub fn payee_in_use(&self, payee_id: PayeeId) -> bool {
         self.transactions
             .values()
-            .any(|t| t.payee_id.as_deref() == Some(payee_id))
+            .any(|t| t.payee_id == Some(payee_id))
     }
 
     // --- categories -------------------------------------------------------
 
     /// A group's categories, in the group's order (SPEC 7.1).
-    pub fn group_categories<'a>(&'a self, group_id: &'a str) -> impl Iterator<Item = &'a Category> {
+    pub fn group_categories(&self, group_id: GroupId) -> impl Iterator<Item = &Category> {
         self.categories
             .values()
             .filter(move |c| c.group_id == group_id)
@@ -777,9 +873,9 @@ impl Plan {
     /// one it has now, so a move to another group sets `group_id` first.
     pub fn place_category(&mut self, category: Category, place: Option<usize>) {
         self.categories.shift_remove(&category.id);
-        let index = place_index(&self.categories, place, |c| c.group_id == category.group_id);
-        self.categories
-            .shift_insert(index, category.id.clone(), category);
+        let group_id = category.group_id;
+        let index = place_index(&self.categories, place, |c| c.group_id == group_id);
+        self.categories.shift_insert(index, category.id, category);
     }
 
     /// Puts an own group at `place` among the plan's other own groups (SPEC
@@ -788,14 +884,14 @@ impl Plan {
     pub fn place_group(&mut self, group: Group, place: Option<usize>) {
         self.groups.shift_remove(&group.id);
         let index = place_index(&self.groups, place, |g| !g.internal);
-        self.groups.shift_insert(index, group.id.clone(), group);
+        self.groups.shift_insert(index, group.id, group);
     }
 
     pub fn group_view(&self, group: &Group) -> GroupView {
         GroupView {
             group: group.clone(),
             categories: self
-                .group_categories(&group.id)
+                .group_categories(group.id)
                 .map(Category::view)
                 .collect(),
         }
@@ -805,11 +901,11 @@ impl Plan {
 
     /// A category's assignments for a month, in the order they were made
     /// (SPEC 18.2).
-    pub fn assignments_in<'a>(
-        &'a self,
-        category_id: &'a str,
+    pub fn assignments_in(
+        &self,
+        category_id: CategoryId,
         month: Month,
-    ) -> impl Iterator<Item = &'a Assignment> {
+    ) -> impl Iterator<Item = &Assignment> {
         self.assignments
             .values()
             .filter(move |a| a.category_id == category_id && a.month == month)
@@ -817,11 +913,11 @@ impl Plan {
 
     /// Every category's `assigned` by month: the sum of its assignments
     /// (SPEC 18.2).
-    pub fn assigned(&self) -> Assigned<'_> {
+    pub fn assigned(&self) -> Assigned {
         let mut assigned = Assigned::new();
         for a in self.assignments.values() {
             *assigned
-                .entry(a.category_id.as_str())
+                .entry(a.category_id)
                 .or_default()
                 .entry(a.month)
                 .or_insert(0) += a.amount;
@@ -832,7 +928,7 @@ impl Plan {
     /// Sets a category's `assigned` for a month (SPEC 11.2) by making an
     /// assignment dated `today` of the difference, unless there is none
     /// (SPEC 18.2).
-    pub fn assign(&mut self, category_id: &str, month: Month, assigned: i64, today: &str) {
+    pub fn assign(&mut self, category_id: CategoryId, month: Month, assigned: i64, today: &str) {
         let before: i64 = self
             .assignments_in(category_id, month)
             .map(|a| a.amount)
@@ -841,33 +937,33 @@ impl Plan {
             return;
         }
         let assignment = Assignment {
-            id: new_id(),
-            category_id: category_id.to_owned(),
+            id: self.next_id(),
+            category_id,
             month,
             date: today.to_owned(),
             amount: assigned - before,
         };
-        self.assignments.insert(assignment.id.clone(), assignment);
+        self.assignments.insert(assignment.id, assignment);
     }
 
     /// Whether a transaction is uncategorized (SPEC 16.1): in an on-budget
     /// account, without a category, and neither a split nor a transfer
     /// between two on-budget accounts.
     pub fn is_uncategorized(&self, t: &Transaction) -> bool {
-        let on_budget = |account_id: &str| {
+        let on_budget = |account_id: AccountId| {
             self.accounts
-                .get(account_id)
+                .get(&account_id)
                 .expect("a transaction's accounts exist")
                 .kind
                 .on_budget()
         };
-        on_budget(&t.account_id)
+        on_budget(t.account_id)
             && t.category_id.is_none()
             && t.subtransactions.is_empty()
-            && !t.transfer_account_id.as_deref().is_some_and(on_budget)
+            && !t.transfer_account_id.is_some_and(on_budget)
     }
 
-    pub fn category_in_use(&self, category_id: &str) -> bool {
+    pub fn category_in_use(&self, category_id: CategoryId) -> bool {
         self.transactions
             .values()
             .any(|t| t.has_category(category_id))
@@ -876,8 +972,8 @@ impl Plan {
     /// Deletes a transaction. Its account forgets its import id, unless
     /// another transaction in the account still has it, so a later import
     /// creates that bank transaction again (SPEC 17.9).
-    pub fn remove_transaction(&mut self, transaction_id: &str) {
-        let Some(removed) = self.transactions.shift_remove(transaction_id) else {
+    pub fn remove_transaction(&mut self, transaction_id: TransactionId) {
+        let Some(removed) = self.transactions.shift_remove(&transaction_id) else {
             return;
         };
         let Some(import) = removed.import else {
@@ -899,9 +995,9 @@ impl Plan {
     /// by month; assignments keep their place in the order they were made.
     /// Without it, its assignments are dropped; the caller checks it isn't
     /// in use.
-    pub fn delete_category(&mut self, category_id: &str, reassign_to: Option<&str>) {
+    pub fn delete_category(&mut self, category_id: CategoryId, reassign_to: Option<CategoryId>) {
         self.categories
-            .shift_remove(category_id)
+            .shift_remove(&category_id)
             .expect("the caller found the category");
         let Some(to) = reassign_to else {
             debug_assert!(!self.category_in_use(category_id));
@@ -916,7 +1012,7 @@ impl Plan {
             .values_mut()
             .filter(|a| a.category_id == category_id)
         {
-            to.clone_into(&mut a.category_id);
+            a.category_id = to;
         }
     }
 }

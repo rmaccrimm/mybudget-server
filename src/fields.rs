@@ -7,6 +7,7 @@ use serde::de::{DeserializeOwned, IntoDeserializer, value};
 
 use crate::calendar::{self, Month};
 use crate::error::ApiError;
+use crate::ids::Id;
 use crate::json::{self, Json, Object};
 
 /// Most milliunits an amount may have either side of 0 (SPEC 3.7).
@@ -127,6 +128,14 @@ pub fn string(field: &str, v: &Json) -> Result<String, ApiError> {
         Json::String(s) => Ok(s.clone()),
         _ => Err(ApiError::bad_request(format!("{field} must be a string"))),
     }
+}
+
+/// An id in a body (SPEC 3.5): a JSON string written as an id of kind `I`.
+/// Whether it names an object of the plan is the caller's check (SPEC 3.4,
+/// 4.5).
+pub fn id<I: Id>(field: &str, v: &Json) -> Result<I, ApiError> {
+    I::parse(&string(field, v)?)
+        .ok_or_else(|| ApiError::bad_request(format!("{field} must be an id")))
 }
 
 /// One of the wire names of the serde enum `T`, such as an account type.
