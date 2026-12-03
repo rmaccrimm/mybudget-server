@@ -42,7 +42,10 @@ mod ofx;
 mod persistence;
 mod store;
 
-use api::{accounts, categories, imports, months, payees, pending_imports, plans, transactions};
+use api::{
+    accounts, categories, imports, months, payees, pending_imports, plans, skipped_files,
+    transactions,
+};
 pub use calendar::today;
 use error::ApiError;
 pub use persistence::migrate;
@@ -135,6 +138,7 @@ pub fn app(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(MAX_IMPORT_BODY, read_body));
     Router::new()
         .route("/health", get(health))
+        .route("/skipped-files", get(skipped_files::list))
         .route("/plans", get(plans::list).post(plans::create))
         .route(
             "/plans/{plan}",

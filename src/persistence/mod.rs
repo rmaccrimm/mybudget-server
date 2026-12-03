@@ -14,6 +14,7 @@ mod records;
 
 use rusqlite::{Connection, OpenFlags};
 use rusqlite_migration::{M, Migrations};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
@@ -214,12 +215,29 @@ fn is_taken(path: &Path, own: Option<&Path>) -> bool {
         .is_none_or(|own| inode(&own) != inode(&found))
 }
 
-/// Writes a line to stderr naming a file the server won't serve, and why
-/// (SPEC 15.7).
-fn skip(path: &Path, reason: impl std::fmt::Display) {
+/// A file the server skipped at startup (SPEC 15.7), as `GET /skipped-files`
+/// lists it (SPEC 15.12).
+#[derive(Clone, Debug, Serialize)]
+pub struct SkippedFile {
+    pub file_name: String,
+    pub reason: String,
+}
+
+/// Records a file the server won't serve, and why: writes a line to stderr
+/// naming it (SPEC 15.7) and lists it in `skipped` (SPEC 15.12).
+fn skip(skipped: &mut Vec<SkippedFile>, path: &Path, reason: impl std::fmt::Display) {
+    let reason = reason.to_string();
     let name = one_line(&path.display().to_string());
-    let reason = one_line(&reason.to_string());
-    crate::log(format_args!("skipping {name}: {reason}"));
+    crate::log(format_args!("skipping {name}: {}", one_line(&reason)));
+    skipped.push(SkippedFile {
+        // Every path here came from a directory entry, which has a name.
+        file_name: path
+            .file_name()
+            .expect("a directory entry has a file name")
+            .to_string_lossy()
+            .into_owned(),
+        reason,
+    });
 }
 
 /// `text` as it is, except that control characters and Unicode's line and
@@ -249,6 +267,8 @@ pub struct PlanFiles {
     dir: PathBuf,
     /// By plan id.
     paths: HashMap<String, PathBuf>,
+    /// Sorted by name (SPEC 15.12).
+    skipped: Vec<SkippedFile>,
 }
 
 impl PlanFiles {
@@ -270,12 +290,13 @@ impl PlanFiles {
         }
         paths.sort();
 
+        let mut skipped = Vec::new();
         // A file the server would serve were it the only one.
         let mut read = Vec::new();
         for path in paths {
             match read_plan_file(&path, prepare) {
                 Ok(plan) => read.push((path, plan)),
-                Err(reason) => skip(&path, reason),
+                Err(reason) => skip(&mut skipped, &path, reason),
             }
         }
 
@@ -290,6 +311,7 @@ impl PlanFiles {
         for (path, plan) in read {
             if files_per_plan[&plan.info.id] > 1 {
                 skip(
+                    &mut skipped,
                     &path,
                     format_args!("another file also holds plan {}", plan.info.id),
                 );
@@ -302,17 +324,26 @@ impl PlanFiles {
                     paths.insert(plan.info.id.clone(), path);
                     plans.push(plan);
                 }
-                Err(reason) => skip(&path, reason),
+                Err(reason) => skip(&mut skipped, &path, reason),
             }
         }
         plans.sort_by(|a, b| (a.created_at, &a.info.id).cmp(&(b.created_at, &b.info.id)));
+        skipped.sort_by(|a, b| a.file_name.cmp(&b.file_name));
         Ok((
             Self {
                 dir: dir.to_owned(),
                 paths,
+                skipped,
             },
             plans,
         ))
+    }
+
+    /// The files skipped when the directory was opened (SPEC 15.12). Fixed
+    /// from then on, since the server reads the directory only at startup
+    /// (SPEC 15.11).
+    pub fn skipped(&self) -> &[SkippedFile] {
+        &self.skipped
     }
 
     /// The path a plan's file gets, never one that something in the

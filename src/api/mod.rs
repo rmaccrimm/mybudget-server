@@ -10,4 +10,5 @@ pub mod months;
 pub mod payees;
 pub mod pending_imports;
 pub mod plans;
+pub mod skipped_files;
 pub mod transactions;

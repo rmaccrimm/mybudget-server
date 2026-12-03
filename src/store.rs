@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 
 use crate::error::ApiError;
 use crate::model::{ById, Plan, Table};
-use crate::persistence::PlanFiles;
+use crate::persistence::{PlanFiles, SkippedFile};
 
 #[derive(Default)]
 pub struct Store {
@@ -45,6 +45,15 @@ impl Store {
 
     pub fn plans(&self) -> impl Iterator<Item = &Plan> {
         self.plans.values()
+    }
+
+    /// The files skipped at startup (SPEC 15.7, 15.12); none without a data
+    /// directory.
+    pub fn skipped(&self) -> &[SkippedFile] {
+        match &self.files {
+            Some(files) => files.skipped(),
+            None => &[],
+        }
     }
 
     pub fn plan(&self, id: &str) -> Result<&Plan, ApiError> {

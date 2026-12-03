@@ -905,6 +905,77 @@ fn a_skipped_file_is_named_as_it_is() {
     assert!(stderr.contains(name), "{stderr}");
 }
 
+/// SPEC 15.12: the files skipped at startup, sorted by name, each with a
+/// reason; files the server ignores are not listed.
+#[test]
+fn skipped_files_are_listed_by_name_with_their_reasons() {
+    let dir = data_dir();
+    let s = start_on(dir.path());
+    new_named_plan(&s, "Household");
+    let other = new_named_plan(&s, "Other");
+    drop(s);
+    fs::copy(
+        dir.path().join("Other.sqlite"),
+        dir.path().join("Copy.sqlite"),
+    )
+    .unwrap();
+    fs::copy(
+        dir.path().join("Other.sqlite"),
+        dir.path().join("Copy 2.sqlite"),
+    )
+    .unwrap();
+    // Two copies of Other's plan remain, so both are skipped (SPEC 15.7).
+    fs::remove_file(dir.path().join("Other.sqlite")).unwrap();
+    Connection::open(dir.path().join("Old.sqlite"))
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x); PRAGMA user_version = 99;")
+        .unwrap();
+    fs::write(dir.path().join("notes.txt"), "ignored").unwrap();
+    fs::write(dir.path().join("Plan.SQLITE"), "ignored").unwrap();
+
+    let s = start_on(dir.path());
+    let skipped = expect(get(&s, "/skipped-files"), 200);
+    let names: Vec<_> = skipped
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Copy 2.sqlite", "Copy.sqlite", "Old.sqlite"]);
+    for file in skipped.as_array().unwrap() {
+        assert!(!file["reason"].as_str().unwrap().is_empty(), "{file}");
+    }
+    assert!(
+        skipped[2]["reason"].as_str().unwrap().contains("99"),
+        "{skipped}"
+    );
+    assert!(
+        skipped[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(other["id"].as_str().unwrap()),
+        "{skipped}"
+    );
+    // The served plan is still served.
+    assert_eq!(expect(get(&s, "/plans"), 200).as_array().unwrap().len(), 1);
+}
+
+/// SPEC 15.12: the list is empty without a data directory, and when nothing
+/// was skipped.
+#[test]
+fn skipped_files_is_empty_when_nothing_was_skipped() {
+    assert_eq!(
+        expect(get(&start(), "/skipped-files"), 200),
+        serde_json::json!([])
+    );
+    let dir = data_dir();
+    fs::write(dir.path().join("notes.txt"), "ignored").unwrap();
+    assert_eq!(
+        expect(get(&start_on(dir.path()), "/skipped-files"), 200),
+        serde_json::json!([])
+    );
+}
+
 /// A new plan's file is made under a temporary name, then given its own, and
 /// gets the permissions any new file would.
 #[test]
