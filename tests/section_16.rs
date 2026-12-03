@@ -30,7 +30,7 @@ impl Fx {
         )
     }
 
-    fn category(&self, name: &str) -> String {
+    fn category(&self, name: &str) -> Value {
         let g = id(&expect(
             post(&self.s, &self.path("category_groups"), r#"{"name": "G"}"#),
             201,
@@ -42,7 +42,7 @@ impl Fx {
         ))
     }
 
-    fn assign(&self, month: &str, cat: &str, amount: i64) {
+    fn assign(&self, month: &str, cat: impl std::fmt::Display, amount: i64) {
         expect(
             patch(
                 &self.s,
@@ -60,7 +60,7 @@ impl Fx {
         )
     }
 
-    fn edit(&self, txn: &str, body: Value) -> Resp {
+    fn edit(&self, txn: impl std::fmt::Display, body: Value) -> Resp {
         patch(
             &self.s,
             &self.path(&format!("transactions/{txn}")),
@@ -72,7 +72,7 @@ impl Fx {
         expect(get(&self.s, &self.path(&format!("months/{month}"))), 200)
     }
 
-    fn uncategorized_ids(&self, flag: &str) -> Vec<String> {
+    fn uncategorized_ids(&self, flag: &str) -> Vec<Value> {
         let list = expect(
             get(
                 &self.s,
@@ -85,7 +85,7 @@ impl Fx {
 }
 
 fn entry(
-    cat: Option<&str>,
+    cat: Option<&Value>,
     assigned: i64,
     activity: i64,
     available: i64,
@@ -102,7 +102,7 @@ fn example_16_5() {
     let f = Fx::new();
     let checking = id(&f.account("Checking", "checking", 1000000));
     let visa = f.account("Visa", "creditCard", 0);
-    let pay = visa["payment_category_id"].as_str().unwrap().to_owned();
+    let pay = visa["payment_category_id"].clone();
     let groceries = f.category("Groceries");
     f.assign("2026-10", &groceries, 300000);
     let spend = f.txn(json!({"account_id": checking, "date": "2026-10-10", "amount": -50000}));
@@ -129,7 +129,7 @@ fn example_16_5() {
                               entry(Some(&groceries), 0, 0, 300000, 0, 0)]})
     );
 
-    expect(f.edit(&id(&spend), json!({"category_id": groceries})), 200);
+    expect(f.edit(id(&spend), json!({"category_id": groceries})), 200);
     let oct = f.month("2026-10");
     assert_eq!(
         oct["uncategorized"],
@@ -169,7 +169,7 @@ fn which_transactions_are_uncategorized() {
     let savings = f.account("Savings", "savings", 0);
     let house = f.account("House", "otherAsset", 0);
     let food = f.category("Food");
-    let field = |a: &Value, k: &str| a[k].as_str().unwrap().to_owned();
+    let field = |a: &Value, k: &str| a[k].clone();
     let checking_id = id(&checking);
 
     let plain =
@@ -233,7 +233,7 @@ fn transfer_to_tracking_keeps_or_loses_its_category() {
     let checking = f.account("Checking", "checking", 0);
     let house = f.account("House", "otherAsset", 0);
     let food = f.category("Food");
-    let house_payee = house["transfer_payee_id"].as_str().unwrap();
+    let house_payee = house["transfer_payee_id"].clone();
     let t = id(&f.txn(json!({"account_id": id(&checking), "date": "2026-10-02", "amount": -1000})));
     // Becoming a transfer to a tracking account keeps its null category.
     let changed = expect(f.edit(&t, json!({"payee_id": house_payee})), 200);
@@ -256,8 +256,8 @@ fn tracking_half_sets_and_keeps_the_on_budget_halfs_category() {
     let house = f.account("House", "otherAsset", 0);
     let car = f.account("Car", "otherAsset", 0);
     let food = f.category("Food");
-    let payee = |a: &Value| a["transfer_payee_id"].as_str().unwrap().to_owned();
-    let get_txn = |t: &str| expect(get(&f.s, &f.path(&format!("transactions/{t}"))), 200);
+    let payee = |a: &Value| a["transfer_payee_id"].clone();
+    let get_txn = |t: &Value| expect(get(&f.s, &f.path(&format!("transactions/{t}"))), 200);
 
     // From the tracking side, the category goes on the on-budget half.
     let t = f.txn(
@@ -265,15 +265,12 @@ fn tracking_half_sets_and_keeps_the_on_budget_halfs_category() {
                          "payee_id": payee(&checking), "category_id": food}),
     );
     assert_eq!(t["category_id"], Value::Null);
-    let other = t["transfer_transaction_id"].as_str().unwrap().to_owned();
+    let other = t["transfer_transaction_id"].clone();
     assert_eq!(get_txn(&other)["category_id"], food);
 
     // Moving the other half to Visa keeps its category (9.3).
-    let moved = expect(f.edit(&id(&t), json!({"payee_id": payee(&visa)})), 200);
-    let new_other = moved["transfer_transaction_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let moved = expect(f.edit(id(&t), json!({"payee_id": payee(&visa)})), 200);
+    let new_other = moved["transfer_transaction_id"].clone();
     assert_ne!(new_other, other);
     let half = get_txn(&new_other);
     assert_eq!(half["account_id"], id(&visa));
@@ -281,7 +278,7 @@ fn tracking_half_sets_and_keeps_the_on_budget_halfs_category() {
     err(&get(&f.s, &f.path(&format!("transactions/{other}"))), 404);
 
     // null from the tracking side leaves the on-budget half uncategorized.
-    expect(f.edit(&id(&t), json!({"category_id": null})), 200);
+    expect(f.edit(id(&t), json!({"category_id": null})), 200);
     assert_eq!(get_txn(&new_other)["category_id"], Value::Null);
     assert_eq!(f.uncategorized_ids("true"), vec![new_other.clone()]);
     // Visa's uncategorized spending, which Uncategorized can't fund (16.2).
@@ -293,15 +290,15 @@ fn tracking_half_sets_and_keeps_the_on_budget_halfs_category() {
     // To another tracking account: no category anywhere, and none allowed.
     err(
         &f.edit(
-            &id(&t),
+            id(&t),
             json!({"payee_id": payee(&car), "category_id": food}),
         ),
         400,
     );
-    expect(f.edit(&id(&t), json!({"payee_id": payee(&car)})), 200);
+    expect(f.edit(id(&t), json!({"payee_id": payee(&car)})), 200);
     // Back to an on-budget account: there's no category to keep.
-    let back = expect(f.edit(&id(&t), json!({"payee_id": payee(&checking)})), 200);
-    let half = get_txn(back["transfer_transaction_id"].as_str().unwrap());
+    let back = expect(f.edit(id(&t), json!({"payee_id": payee(&checking)})), 200);
+    let half = get_txn(&back["transfer_transaction_id"]);
     assert_eq!(half["category_id"], Value::Null);
 }
 
@@ -310,15 +307,12 @@ fn card_half_left_without_a_transfer_is_an_uncategorized_refund() {
     let f = Fx::new();
     let checking = f.account("Checking", "checking", 100000);
     let visa = f.account("Visa", "creditCard", 0);
-    let pay = visa["payment_category_id"].as_str().unwrap().to_owned();
+    let pay = visa["payment_category_id"].clone();
     let payment = f.txn(
         json!({"account_id": id(&checking), "date": "2026-10-20", "amount": -20000,
                                "payee_id": visa["transfer_payee_id"]}),
     );
-    let visa_half = payment["transfer_transaction_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let visa_half = payment["transfer_transaction_id"].clone();
     // Visa owed nothing, so the payment is all money in credit and pays
     // nothing (SPEC 20.3).
     let nothing = entry(Some(&pay), 0, 0, 0, 0, 0);

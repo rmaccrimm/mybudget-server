@@ -29,7 +29,7 @@ impl Fx {
         )
     }
 
-    fn category(&self, name: &str) -> String {
+    fn category(&self, name: &str) -> Value {
         let g = id(&expect(
             post(
                 &self.s,
@@ -49,7 +49,7 @@ impl Fx {
         ))
     }
 
-    fn assign(&self, month: &str, cat: &str, amount: i64) {
+    fn assign(&self, month: &str, cat: &Value, amount: i64) {
         expect(
             patch(
                 &self.s,
@@ -79,7 +79,14 @@ impl Fx {
     }
 }
 
-fn entry(cat: &str, assigned: i64, activity: i64, available: i64, cash: i64, credit: i64) -> Value {
+fn entry(
+    cat: &Value,
+    assigned: i64,
+    activity: i64,
+    available: i64,
+    cash: i64,
+    credit: i64,
+) -> Value {
     json!({"category_id": cat, "assigned": assigned, "activity": activity, "available": available,
            "cash_overspending": cash, "credit_overspending": credit,
            "target": null, "due": null, "underfunded": null})
@@ -91,8 +98,8 @@ fn example_12_7() {
     let checking = id(&f.account("Checking", "checking", 1000000));
     let visa = f.account("Visa", "creditCard", -200000);
     let visa_id = id(&visa);
-    let pay = visa["payment_category_id"].as_str().unwrap().to_owned();
-    let visa_payee = visa["transfer_payee_id"].as_str().unwrap().to_owned();
+    let pay = visa["payment_category_id"].clone();
+    let visa_payee = visa["transfer_payee_id"].clone();
     let groceries = f.category("Groceries");
     f.assign("2026-10", &groceries, 300000);
     f.assign("2026-10", &pay, 200000);
@@ -129,8 +136,8 @@ fn funding_order_cash_first_and_cash_advances() {
     let a = f.account("A", "creditCard", 0);
     let b = f.account("B", "lineOfCredit", 0);
     let (a_id, b_id) = (id(&a), id(&b));
-    let pa = a["payment_category_id"].as_str().unwrap().to_owned();
-    let pb = b["payment_category_id"].as_str().unwrap().to_owned();
+    let pa = a["payment_category_id"].clone();
+    let pb = b["payment_category_id"].clone();
     let c = f.category("Food");
     f.assign("2026-10", &c, 100000);
     // Cash spends 30, B spends 50, A spends 50 and refunds 10 in the month.

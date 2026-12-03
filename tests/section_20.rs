@@ -30,7 +30,7 @@ impl Fx {
         )
     }
 
-    fn category(&self, name: &str) -> String {
+    fn category(&self, name: &str) -> Value {
         let g = id(&expect(
             post(&self.s, &self.path("category_groups"), r#"{"name": "G"}"#),
             201,
@@ -42,7 +42,7 @@ impl Fx {
         ))
     }
 
-    fn assign(&self, month: &str, cat: &str, amount: i64) {
+    fn assign(&self, month: &str, cat: &Value, amount: i64) {
         expect(
             patch(
                 &self.s,
@@ -66,12 +66,12 @@ impl Fx {
 }
 
 /// The month entry of the category `cat` in `month` (SPEC 11.6).
-fn entry<'a>(month: &'a Value, cat: &str) -> &'a Value {
+fn entry<'a>(month: &'a Value, cat: &Value) -> &'a Value {
     month["categories"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["category_id"] == cat)
+        .find(|e| e["category_id"] == *cat)
         .unwrap()
 }
 
@@ -82,7 +82,7 @@ fn section_20_5_example() {
     let checking = f.account("Checking", "checking", 1_000_000);
     let visa = f.account("Visa", "creditCard", 0);
     let visa_id = id(&visa);
-    let pay = visa["payment_category_id"].as_str().unwrap().to_owned();
+    let pay = visa["payment_category_id"].clone();
     let groceries = f.category("Groceries");
     f.assign("2026-10", &groceries, 200_000);
 
@@ -99,7 +99,7 @@ fn section_20_5_example() {
     // A statement credit of 25.00 that takes Visa to 75.00 is income.
     f.txn(
         json!({"account_id": visa_id, "date": "2026-10-25", "amount": 25_000,
-                 "payee_name": "Bank", "category_id": "ready_to_assign"}),
+                 "payee_name": "Bank", "category_id": 1}),
     );
 
     let oct = f.month("2026-10");
@@ -157,7 +157,7 @@ fn section_20_4_money_in_credit_pays_another_card() {
     assert_eq!(oct["income"], 50_000);
     assert_eq!(oct["cash_advances"], 0);
     assert_eq!(oct["ready_to_assign"], 50_000);
-    let pay_b = b["payment_category_id"].as_str().unwrap();
-    assert_eq!(entry(&oct, pay_b)["activity"], -30_000);
-    assert_eq!(entry(&oct, pay_b)["available"], -30_000);
+    let pay_b = b["payment_category_id"].clone();
+    assert_eq!(entry(&oct, &pay_b)["activity"], -30_000);
+    assert_eq!(entry(&oct, &pay_b)["available"], -30_000);
 }

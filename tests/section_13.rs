@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 struct Fixture {
     s: Server,
     p: String,
-    checking: String,
-    groceries: String,
-    rent: String,
-    dining: String,
+    checking: Value,
+    groceries: Value,
+    rent: Value,
+    dining: Value,
 }
 
 /// SPEC 11.8's plan.
@@ -61,7 +61,7 @@ impl Fixture {
         format!("/plans/{}/{rest}", self.p)
     }
 
-    fn assign(&self, month: &str, cat: &str, amount: i64) {
+    fn assign(&self, month: &str, cat: &Value, amount: i64) {
         let body = json!({"assigned": amount}).to_string();
         expect(
             patch(
@@ -81,7 +81,7 @@ impl Fixture {
         )
     }
 
-    fn delete(&self, cat: &str, query: &str) -> Resp {
+    fn delete(&self, cat: impl std::fmt::Display, query: &str) -> Resp {
         delete(&self.s, &self.path(&format!("categories/{cat}{query}")))
     }
 
@@ -89,7 +89,7 @@ impl Fixture {
         get(&self.s, &self.path(rest))
     }
 
-    fn category_ids(&self) -> Vec<String> {
+    fn category_ids(&self) -> Vec<Value> {
         let groups = expect(self.get("categories"), 200);
         groups
             .as_array()
@@ -104,7 +104,10 @@ impl Fixture {
 fn in_use_needs_reassign_to() {
     let f = setup();
     err(&f.delete(&f.dining, ""), 409);
-    assert_eq!(f.category_ids(), [f.groceries.as_str(), &f.rent, &f.dining]);
+    assert_eq!(
+        f.category_ids(),
+        [f.groceries.clone(), f.rent.clone(), f.dining.clone()]
+    );
 }
 
 #[test]
@@ -137,12 +140,12 @@ fn reassigns_transactions_and_assigned() {
         split["subtransactions"][0],
         json!({"amount": -4000, "category_id": f.groceries, "memo": "tip"})
     );
-    assert_eq!(split["subtransactions"][1]["category_id"], json!(f.rent));
+    assert_eq!(split["subtransactions"][1]["category_id"], f.rent);
 
     let nov = expect(f.get("months/2026-11"), 200);
     assert_eq!(nov["cash_overspending_last_month"], 0);
     assert_eq!(nov["categories"].as_array().unwrap().len(), 2);
-    assert_eq!(f.category_ids(), [f.groceries.as_str(), &f.rent]);
+    assert_eq!(f.category_ids(), [f.groceries.clone(), f.rent.clone()]);
 }
 
 #[test]
@@ -181,8 +184,14 @@ fn invalid_reassign_to() {
     let f = setup();
     let visa = r#"{"name": "Visa", "type": "creditCard"}"#;
     let visa = expect(post(&f.s, &f.path("accounts"), visa), 201);
-    let payment = visa["payment_category_id"].as_str().unwrap();
-    for target in [f.dining.as_str(), "ready_to_assign", payment, "nope"] {
+    let payment = visa["payment_category_id"].clone();
+    // Ready to Assign (1) isn't one of the plan's user categories (SPEC 13.2).
+    for target in [
+        f.dining.to_string(),
+        "1".into(),
+        payment.to_string(),
+        "nope".into(),
+    ] {
         err(&f.delete(&f.dining, &format!("?reassign_to={target}")), 400);
     }
     // Every value is checked; the last counts (SPEC 3.5).
@@ -207,8 +216,8 @@ fn invalid_reassign_to() {
     );
     assert_eq!(entry["assigned"], 450000);
 
-    err(&f.delete(payment, ""), 400);
-    err(&f.delete("ready_to_assign", ""), 404);
+    err(&f.delete(&payment, ""), 400);
+    err(&f.delete(1, ""), 404);
     err(
         &req(
             &f.s,

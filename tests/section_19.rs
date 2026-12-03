@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 struct Fx {
     s: Server,
     p: String,
-    checking: String,
+    checking: Value,
 }
 
 impl Fx {
@@ -42,7 +42,7 @@ impl Fx {
     }
 
     /// Adds `file` as a pending import named October.ofx.
-    fn add(&self, file: &str, account: Option<&str>) -> Resp {
+    fn add(&self, file: &str, account: Option<&Value>) -> Resp {
         self.write(
             "pending-imports",
             &json!({"file": encode(file.as_bytes()), "file_name": "October.ofx",
@@ -51,13 +51,8 @@ impl Fx {
     }
 }
 
-fn pending_ids(listed: &Value) -> Vec<&str> {
-    listed
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["id"].as_str().unwrap())
-        .collect()
+fn pending_ids(listed: &Value) -> Vec<Value> {
+    listed.as_array().unwrap().iter().map(id).collect()
 }
 
 #[test]
@@ -66,7 +61,7 @@ fn a_pending_import_is_added_listed_previewed_and_imported() {
     let added = expect(f.add(FILE, Some(&f.checking)), 201);
     let digest = Sha256::digest(FILE.as_bytes());
     assert_eq!(added["file_name"], "October.ofx");
-    assert_eq!(added["account_id"], f.checking.as_str());
+    assert_eq!(added["account_id"], f.checking);
     assert_eq!(added["received"], "2026-11-05");
     assert_eq!(added["sha256"], format!("{digest:x}"));
     assert_eq!(added["transaction_count"], 3);
@@ -137,7 +132,7 @@ fn the_file_comes_in_one_field_or_the_other() {
     // Nothing was imported, so the pending import is still there.
     assert_eq!(
         pending_ids(&expect(f.read("pending-imports"), 200)),
-        [pending.as_str()]
+        std::slice::from_ref(&pending)
     );
 }
 
@@ -148,7 +143,7 @@ fn pending_imports_are_listed_oldest_first_and_dismissed_alone() {
     let second = id(&expect(f.add(&FILE.replace("ACME", "ACMX"), None), 201));
     assert_eq!(
         pending_ids(&expect(f.read("pending-imports"), 200)),
-        [first.as_str(), second.as_str()]
+        [first.clone(), second.clone()]
     );
 
     let dismissed = delete(&f.s, &f.path(&format!("pending-imports/{first}")));
@@ -156,7 +151,7 @@ fn pending_imports_are_listed_oldest_first_and_dismissed_alone() {
     assert!(dismissed.body.is_empty());
     assert_eq!(
         pending_ids(&expect(f.read("pending-imports"), 200)),
-        [second.as_str()]
+        std::slice::from_ref(&second)
     );
     err(&f.read(&format!("pending-imports/{first}")), 404);
     err(
@@ -171,7 +166,7 @@ fn pending_imports_are_listed_oldest_first_and_dismissed_alone() {
 fn a_bad_pending_import_is_refused_and_nothing_is_added() {
     let f = Fx::new();
     err(&f.add("not OFX", None), 400);
-    err(&f.add(FILE, Some("no-such-account")), 400);
+    err(&f.add(FILE, Some(&json!("no-such-account"))), 400);
     let encoded = encode(FILE.as_bytes());
     for name in [String::new(), "x".repeat(256)] {
         let body = json!({"file": encoded, "file_name": name});
@@ -383,7 +378,7 @@ fn pending_imports_and_fingerprints_persist_and_migrate_to_version_3() {
 
     let s = start_on(dir.path());
     assert_eq!(expect(get(&s, &plan_path), 200), listed);
-    assert_eq!(pending_ids(&listed), [pending.as_str()]);
+    assert_eq!(pending_ids(&listed), std::slice::from_ref(&pending));
     drop(s);
 
     // Migrating to version 3 drops pending imports and fingerprints (SPEC 19.6).

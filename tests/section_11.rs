@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 struct Fixture {
     s: Server,
     p: String,
-    checking: String,
-    groceries: String,
-    rent: String,
-    dining: String,
+    checking: Value,
+    groceries: Value,
+    rent: Value,
+    dining: Value,
 }
 
 fn setup(starting: i64) -> Fixture {
@@ -40,7 +40,7 @@ fn setup(starting: i64) -> Fixture {
             post(
                 &s,
                 &format!("/plans/{p}/categories"),
-                &format!(r#"{{"group_id": "{g}", "name": "{name}"}}"#),
+                &format!(r#"{{"group_id": {g}, "name": "{name}"}}"#),
             ),
             201,
         ))
@@ -59,7 +59,7 @@ fn setup(starting: i64) -> Fixture {
 }
 
 impl Fixture {
-    fn assign(&self, month: &str, cat: &str, amount: i64) -> Value {
+    fn assign(&self, month: &str, cat: impl std::fmt::Display, amount: i64) -> Value {
         expect(
             patch(
                 &self.s,
@@ -70,7 +70,7 @@ impl Fixture {
         )
     }
 
-    fn spend(&self, date: &str, cat: &str, amount: i64) -> Value {
+    fn spend(&self, date: &str, cat: &Value, amount: i64) -> Value {
         let body = json!({"account_id": self.checking, "date": date, "amount": amount, "category_id": cat});
         expect(
             post(
@@ -90,7 +90,7 @@ impl Fixture {
     }
 }
 
-fn entry(cat: &str, assigned: i64, activity: i64, available: i64, cash_over: i64) -> Value {
+fn entry(cat: &Value, assigned: i64, activity: i64, available: i64, cash_over: i64) -> Value {
     json!({"category_id": cat, "assigned": assigned, "activity": activity, "available": available,
            "cash_overspending": cash_over, "credit_overspending": 0,
            "target": null, "due": null, "underfunded": null})
@@ -173,7 +173,7 @@ fn income_only_counts_cash_lines_and_splits() {
     ));
     let _ = tracking;
     let body = json!({"account_id": f.checking, "date": "2026-10-06", "amount": 100000,
-        "subtransactions": [{"amount": 150000, "category_id": "ready_to_assign"},
+        "subtransactions": [{"amount": 150000, "category_id": 1},
                             {"amount": -50000, "category_id": f.groceries}]});
     expect(
         post(&f.s, &format!("/plans/{p}/transactions"), &body.to_string()),
@@ -234,13 +234,13 @@ fn scoping_hidden_and_payment_categories() {
         ),
         201,
     );
-    let pay = visa["payment_category_id"].as_str().unwrap().to_string();
+    let pay = visa["payment_category_id"].clone();
     assert_eq!(
         f.assign("2026-10", &pay, 70000),
         entry(&pay, 70000, 0, 70000, 0)
     );
     let oct = f.month("2026-10");
-    assert_eq!(oct["categories"][0]["category_id"], pay.as_str());
+    assert_eq!(oct["categories"][0]["category_id"], pay);
     assert_eq!(oct["assigned"], 170000);
     assert_eq!(
         delete(&f.s, &format!("/plans/{p}/accounts/{}", id(&visa))).status,
@@ -259,17 +259,15 @@ fn errors() {
     err(&get(&f.s, &format!("/plans/{p}/months/2026-13")), 400);
     err(&get(&f.s, &format!("/plans/{p}/months/1899-12")), 400);
     err(&get(&f.s, "/plans/nope/months/2026-10"), 404);
+    // Ready to Assign (1) isn't a category, so it has no entry (SPEC 11.2).
     err(
-        &get(
-            &f.s,
-            &format!("/plans/{p}/months/2026-10/categories/ready_to_assign"),
-        ),
+        &get(&f.s, &format!("/plans/{p}/months/2026-10/categories/1")),
         404,
     );
     err(
         &patch(
             &f.s,
-            &format!("/plans/{p}/months/2026-10/categories/ready_to_assign"),
+            &format!("/plans/{p}/months/2026-10/categories/1"),
             r#"{"assigned": 1}"#,
         ),
         404,

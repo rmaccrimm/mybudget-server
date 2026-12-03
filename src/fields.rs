@@ -130,12 +130,16 @@ pub fn string(field: &str, v: &Json) -> Result<String, ApiError> {
     }
 }
 
-/// An id in a body (SPEC 3.5): a JSON string written as an id of kind `I`.
+/// An id in a body (SPEC 3.5): a JSON integer written as an id of kind `I`,
+/// with no sign, fraction or exponent, so a string, `17.0` or `1e1` is 400.
 /// Whether it names an object of the plan is the caller's check (SPEC 3.4,
 /// 4.5).
 pub fn id<I: Id>(field: &str, v: &Json) -> Result<I, ApiError> {
-    I::parse(&string(field, v)?)
-        .ok_or_else(|| ApiError::bad_request(format!("{field} must be an id")))
+    let parsed = match v {
+        Json::Number(raw) => I::parse(raw),
+        _ => None,
+    };
+    parsed.ok_or_else(|| ApiError::bad_request(format!("{field} must be an id")))
 }
 
 /// One of the wire names of the serde enum `T`, such as an account type.

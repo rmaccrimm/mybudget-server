@@ -117,12 +117,12 @@ fn fill(s: &Server, plan: &str) {
         post(s, &p("/category_groups"), r#"{"name": "Everyday"}"#),
         201,
     ));
-    let new_category = |group: &str, name: &str| {
+    let new_category = |group: &Value, name: &str| {
         id(&expect(
             post(
                 s,
                 &p("/categories"),
-                &format!(r#"{{"group_id": "{group}", "name": "{name}"}}"#),
+                &format!(r#"{{"group_id": {group}, "name": "{name}"}}"#),
             ),
             201,
         ))
@@ -136,7 +136,7 @@ fn fill(s: &Server, plan: &str) {
         patch(
             s,
             &p(&format!("/categories/{rent}")),
-            &format!(r#"{{"group_id": "{everyday}", "hidden": true}}"#),
+            &format!(r#"{{"group_id": {everyday}, "hidden": true}}"#),
         ),
         200,
     );
@@ -162,7 +162,7 @@ fn fill(s: &Server, plan: &str) {
             200,
         );
     }
-    let visa_payment = visa["payment_category_id"].as_str().unwrap();
+    let visa_payment = visa["payment_category_id"].clone();
     expect(
         patch(
             s,
@@ -172,30 +172,30 @@ fn fill(s: &Server, plan: &str) {
         200,
     );
     let visa_id = id(&visa);
-    let visa_payee = visa["transfer_payee_id"].as_str().unwrap();
+    let visa_payee = visa["transfer_payee_id"].clone();
     let txn = |body: String| id(&expect(post(s, &p("/transactions"), &body), 201));
     txn(format!(
-        r#"{{"account_id": "{checking}", "date": "2026-10-04", "amount": -12000, "payee_name": "Corner Shop",
-            "category_id": "{groceries}", "memo": "weekly", "flag_color": "red", "cleared": "reconciled"}}"#
+        r#"{{"account_id": {checking}, "date": "2026-10-04", "amount": -12000, "payee_name": "Corner Shop",
+            "category_id": {groceries}, "memo": "weekly", "flag_color": "red", "cleared": "reconciled"}}"#
     ));
     txn(format!(
-        r#"{{"account_id": "{visa_id}", "date": "2026-10-04", "amount": -9000, "payee_name": "Megastore",
-            "subtransactions": [{{"amount": -6000, "category_id": "{groceries}"}},
-                                {{"amount": -3000, "category_id": "{dining}", "memo": "lunch"}}]}}"#
+        r#"{{"account_id": {visa_id}, "date": "2026-10-04", "amount": -9000, "payee_name": "Megastore",
+            "subtransactions": [{{"amount": -6000, "category_id": {groceries}}},
+                                {{"amount": -3000, "category_id": {dining}, "memo": "lunch"}}]}}"#
     ));
     txn(format!(
-        r#"{{"account_id": "{checking}", "date": "2026-10-20", "amount": -5000, "payee_id": "{visa_payee}", "approved": false}}"#
+        r#"{{"account_id": {checking}, "date": "2026-10-20", "amount": -5000, "payee_id": {visa_payee}, "approved": false}}"#
     ));
     let house_view = expect(get(s, &p(&format!("/accounts/{house}"))), 200);
-    let house_payee = house_view["transfer_payee_id"].as_str().unwrap();
+    let house_payee = house_view["transfer_payee_id"].clone();
     txn(format!(
-        r#"{{"account_id": "{checking}", "date": "2026-09-30", "amount": -1000, "payee_id": "{house_payee}", "category_id": "{dining}"}}"#
+        r#"{{"account_id": {checking}, "date": "2026-09-30", "amount": -1000, "payee_id": {house_payee}, "category_id": {dining}}}"#
     ));
     let early = txn(format!(
-        r#"{{"account_id": "{checking}", "date": "2026-10-01", "amount": -100, "category_id": "{gone}"}}"#
+        r#"{{"account_id": {checking}, "date": "2026-10-01", "amount": -100, "category_id": {gone}}}"#
     ));
     txn(format!(
-        r#"{{"account_id": "{checking}", "date": "2026-11-02", "amount": 70000, "category_id": "ready_to_assign"}}"#
+        r#"{{"account_id": {checking}, "date": "2026-11-02", "amount": 70000, "category_id": 1}}"#
     ));
     // Deleting an early transaction and a category leaves gaps behind.
     assert_eq!(delete(s, &p(&format!("/transactions/{early}"))).status, 204);
@@ -210,7 +210,7 @@ fn fill(s: &Server, plan: &str) {
 fn a_plan_survives_being_killed_and_restarted() {
     let dir = data_dir();
     let s = start_on(dir.path());
-    let plan = id(&new_named_plan(&s, "Household"));
+    let plan = plan_id(&new_named_plan(&s, "Household"));
     fill(&s, &plan);
     let before = snapshot(&s, &plan);
     drop(s);
@@ -267,7 +267,7 @@ fn files_are_named_after_plans() {
     new_named_plan(&s, "Bills/Rent: 2027");
     new_named_plan(&s, " .hidden. ");
     new_named_plan(&s, "...");
-    let twin_file = format!("Household ({}).sqlite", &id(&twin)[..8]);
+    let twin_file = format!("Household ({}).sqlite", &plan_id(&twin)[..8]);
     assert_eq!(
         files(dir.path()),
         [
@@ -285,7 +285,7 @@ fn files_are_named_after_plans() {
     expect(
         patch(
             &s,
-            &format!("/plans/{}", id(&twin)),
+            &format!("/plans/{}", plan_id(&twin)),
             r#"{"name": "Household."}"#,
         ),
         200,
@@ -295,7 +295,7 @@ fn files_are_named_after_plans() {
     expect(
         patch(
             &s,
-            &format!("/plans/{}", id(&household)),
+            &format!("/plans/{}", plan_id(&household)),
             r#"{"name": "household"}"#,
         ),
         200,
@@ -308,7 +308,7 @@ fn files_are_named_after_plans() {
     expect(
         patch(
             &s,
-            &format!("/plans/{}", id(&household)),
+            &format!("/plans/{}", plan_id(&household)),
             r#"{"name": "Groceries"}"#,
         ),
         200,
@@ -316,7 +316,7 @@ fn files_are_named_after_plans() {
     assert!(files(dir.path()).contains(&"Groceries.sqlite".to_owned()));
     // Deleting a plan deletes its file.
     assert_eq!(
-        delete(&s, &format!("/plans/{}", id(&household))).status,
+        delete(&s, &format!("/plans/{}", plan_id(&household))).status,
         204
     );
     assert!(
@@ -346,7 +346,7 @@ fn journal_files_left_beside_a_plan_file_are_gone_once_it_starts() {
     for (suffix, bytes) in stale {
         let dir = data_dir();
         let s = start_on(dir.path());
-        let plan = id(&new_named_plan(&s, "Household"));
+        let plan = plan_id(&new_named_plan(&s, "Household"));
         let before = snapshot(&s, &plan);
         drop(s);
         fs::write(dir.path().join(format!("Household.sqlite{suffix}")), bytes).unwrap();
@@ -365,7 +365,7 @@ fn journal_files_left_beside_a_plan_file_are_gone_once_it_starts() {
 fn a_plan_file_in_wal_mode_is_served_and_leaves_no_wal() {
     let dir = data_dir();
     let s = start_on(dir.path());
-    let plan = id(&new_named_plan(&s, "Household"));
+    let plan = plan_id(&new_named_plan(&s, "Household"));
     drop(s);
     let file = dir.path().join("Household.sqlite");
     // Closing without a checkpoint leaves the change in the WAL only.
@@ -444,12 +444,12 @@ fn files_it_cant_use_are_skipped_and_left_alone() {
     let copied_again = new_named_plan(&s, "Copied");
     assert!(
         dir.path()
-            .join(format!("Garbage ({}).sqlite", &id(&garbage)[..8]))
+            .join(format!("Garbage ({}).sqlite", &plan_id(&garbage)[..8]))
             .exists()
     );
     assert!(
         dir.path()
-            .join(format!("Copied ({}).sqlite", &id(&copied_again)[..8]))
+            .join(format!("Copied ({}).sqlite", &plan_id(&copied_again)[..8]))
             .exists()
     );
     let _ = copied;
@@ -643,7 +643,7 @@ fn the_data_directory_is_created_with_its_parents() {
 fn a_change_that_cant_be_saved_returns_500_and_changes_nothing() {
     let dir = data_dir();
     let s = start_on(dir.path());
-    let plan = id(&new_named_plan(&s, "Household"));
+    let plan = plan_id(&new_named_plan(&s, "Household"));
     let before = snapshot(&s, &plan);
     let read_only =
         |mode| fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
@@ -683,7 +683,7 @@ fn a_change_that_cant_be_saved_returns_500_and_changes_nothing() {
 fn a_read_only_plan_file_keeps_its_name_and_data() {
     let dir = data_dir();
     let s = start_on(dir.path());
-    let plan = id(&new_named_plan(&s, "Household"));
+    let plan = plan_id(&new_named_plan(&s, "Household"));
     let before = snapshot(&s, &plan);
     let file = dir.path().join("Household.sqlite");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
@@ -712,7 +712,7 @@ fn a_read_only_plan_file_keeps_its_name_and_data() {
 fn a_rename_falls_back_to_the_whole_id_then_returns_500() {
     let dir = data_dir();
     let s = start_on(dir.path());
-    let plan = id(&new_named_plan(&s, "Household"));
+    let plan = plan_id(&new_named_plan(&s, "Household"));
     let rename = |name: &str| {
         patch(
             &s,
@@ -751,7 +751,7 @@ fn named_pipes_are_skipped_and_count_as_taken() {
     let dir = data_dir();
     mkfifo(&dir.path().join("Pipe.sqlite"));
     let s = start_on(dir.path());
-    let plan = id(&new_named_plan(&s, "Pipe"));
+    let plan = plan_id(&new_named_plan(&s, "Pipe"));
     assert!(
         dir.path()
             .join(format!("Pipe ({}).sqlite", &plan[..8]))
@@ -778,7 +778,7 @@ fn a_closed_stderr_stops_nothing() {
     let s = start_with(|c| {
         c.env("MYBUDGET_DATA", dir.path()).stderr(writer);
     });
-    let plan = id(&new_named_plan(&s, "Garbage"));
+    let plan = plan_id(&new_named_plan(&s, "Garbage"));
     let rename = || patch(&s, &format!("/plans/{plan}"), r#"{"name": "Renamed"}"#);
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
     err(&rename(), 500);
@@ -1048,7 +1048,7 @@ fn rows(file: &Path) -> Vec<String> {
 }
 
 /// The id of the plan's group called `name`.
-fn group_id(s: &Server, plan: &str, name: &str) -> String {
+fn group_id(s: &Server, plan: &str, name: &str) -> Value {
     let groups = expect(get(s, &format!("/plans/{plan}/categories")), 200);
     groups
         .as_array()
@@ -1056,9 +1056,7 @@ fn group_id(s: &Server, plan: &str, name: &str) -> String {
         .iter()
         .find(|g| g["name"] == name)
         .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_string()
+        .clone()
 }
 
 /// SPEC 15.14: going down to an older version and back up gives every object
@@ -1077,12 +1075,12 @@ fn ids_survive_a_trip_below_version_6() {
             post(
                 &s,
                 &format!("/plans/{plan}/categories"),
-                &format!(r#"{{"group_id": "{everyday}", "name": "{name}"}}"#),
+                &format!(r#"{{"group_id": {everyday}, "name": "{name}"}}"#),
             ),
             201,
         ))
     };
-    let assign = |category: &str| {
+    let assign = |category: &Value| {
         expect(
             patch(
                 &s,
@@ -1124,7 +1122,7 @@ fn a_first_upgrade_numbers_categories_in_list_order() {
         post(
             &s,
             &format!("/plans/{plan}/categories"),
-            &format!(r#"{{"group_id": "{bills}", "name": "Late"}}"#),
+            &format!(r#"{{"group_id": {bills}, "name": "Late"}}"#),
         ),
         201,
     );
@@ -1158,7 +1156,7 @@ fn a_first_upgrade_numbers_categories_in_list_order() {
         .unwrap()
         .iter()
         .flat_map(|g| g["categories"].as_array().unwrap())
-        .map(|c| c["id"].as_str().unwrap().parse().unwrap())
+        .map(|c| c["id"].as_i64().unwrap())
         .collect();
     assert_eq!(ids.len(), 5, "{ids:?}");
     assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");

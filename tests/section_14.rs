@@ -7,13 +7,13 @@ use serde_json::{Value, json};
 
 /// SPEC 14.3's Checking: a 2500.00 starting balance, a cleared -120.00 and
 /// an uncleared -35.00. Returns the plan and the account.
-fn checking(s: &Server) -> (String, String) {
+fn checking(s: &Server) -> (String, Value) {
     let p = new_plan(s);
     let body = r#"{"name": "Checking", "type": "checking", "starting_balance": 2500000, "starting_date": "2026-10-01"}"#;
     let a = id(&expect(post(s, &format!("/plans/{p}/accounts"), body), 201));
     for (amount, cleared) in [(-120000, "cleared"), (-35000, "uncleared")] {
         let body = json!({"account_id": a, "date": "2026-10-04", "amount": amount,
-                          "category_id": "ready_to_assign", "cleared": cleared});
+                          "category_id": 1, "cleared": cleared});
         expect(
             post(s, &format!("/plans/{p}/transactions"), &body.to_string()),
             201,
@@ -22,7 +22,7 @@ fn checking(s: &Server) -> (String, String) {
     (p, a)
 }
 
-fn reconcile(s: &Server, p: &str, a: &str, body: &str) -> Resp {
+fn reconcile(s: &Server, p: &str, a: impl std::fmt::Display, body: &str) -> Resp {
     post(s, &format!("/plans/{p}/accounts/{a}/reconcile"), body)
 }
 
@@ -49,15 +49,12 @@ fn spec_14_example() {
     let adj = &r["adjustment"];
     assert_eq!(adj["amount"], -4500);
     assert_eq!(adj["date"], "2026-10-31");
-    assert_eq!(adj["category_id"], "ready_to_assign");
+    assert_eq!(adj["category_id"], 1);
     assert_eq!(adj["cleared"], "reconciled");
     assert_eq!(adj["memo"], Value::Null);
     assert_eq!(adj["subtransactions"], json!([]));
     let payee = expect(
-        get(
-            &s,
-            &format!("/plans/{p}/payees/{}", adj["payee_id"].as_str().unwrap()),
-        ),
+        get(&s, &format!("/plans/{p}/payees/{}", adj["payee_id"])),
         200,
     );
     assert_eq!(payee["name"], "Reconciliation Balance Adjustment");

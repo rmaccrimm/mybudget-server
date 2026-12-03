@@ -28,7 +28,7 @@ fn accounts_create_list_and_balances() {
         201,
     );
     let cid = id(&checking);
-    let cpayee = checking["transfer_payee_id"].as_str().unwrap().to_string();
+    let cpayee = checking["transfer_payee_id"].clone();
     assert_eq!(
         checking,
         json!({"id": cid, "name": "Checking", "type": "checking", "on_budget": true, "closed": false,
@@ -39,7 +39,7 @@ fn accounts_create_list_and_balances() {
     assert_eq!(expect(get(&s, &format!("{accounts}/{cid}")), 200), checking);
 
     let payees = expect(get(&s, &format!("/plans/{p}/payees")), 200);
-    let sb = payees[1]["id"].as_str().unwrap();
+    let sb = payees[1]["id"].clone();
     assert_eq!(
         payees,
         json!([{"id": cpayee, "name": "Transfer : Checking", "transfer_account_id": cid},
@@ -56,7 +56,7 @@ fn accounts_create_list_and_balances() {
     );
     assert_eq!(visa["balance"], -350000);
     assert_eq!(visa["note"], "n");
-    let vpay = visa["payment_category_id"].as_str().unwrap().to_string();
+    let vpay = visa["payment_category_id"].clone();
     // The existing Starting Balance payee is reused.
     assert_eq!(
         expect(get(&s, &format!("/plans/{p}/payees")), 200)
@@ -109,7 +109,7 @@ fn accounts_create_list_and_balances() {
         ),
         201,
     );
-    assert!(loc["payment_category_id"].is_string());
+    assert!(loc["payment_category_id"].is_number());
     assert_eq!(loc["balance"], 1_000_000_000_000i64);
 
     let before = (
@@ -170,8 +170,8 @@ fn accounts_patch_close_and_delete() {
     );
     let vid = id(&visa);
     let vpath = format!("{accounts}/{vid}");
-    let vpay = visa["payment_category_id"].as_str().unwrap().to_string();
-    let vpayee = visa["transfer_payee_id"].as_str().unwrap().to_string();
+    let vpay = visa["payment_category_id"].clone();
+    let vpayee = visa["transfer_payee_id"].clone();
 
     let renamed = expect(
         patch(
@@ -243,7 +243,7 @@ fn accounts_patch_close_and_delete() {
         post(&s, &accounts, r#"{"name": "MC", "type": "creditCard"}"#),
         201,
     );
-    let mcpay = mc["payment_category_id"].as_str().unwrap().to_string();
+    let mcpay = mc["payment_category_id"].clone();
     let cats = expect(get(&s, &format!("/plans/{p}/categories")), 200);
     assert_eq!(names(&cats[0]["categories"]), ["Visa Gold", "MC"]);
     assert_eq!(delete(&s, &format!("{accounts}/{}", id(&mc))).status, 204);
@@ -251,10 +251,7 @@ fn accounts_patch_close_and_delete() {
     err(
         &get(
             &s,
-            &format!(
-                "/plans/{p}/payees/{}",
-                mc["transfer_payee_id"].as_str().unwrap()
-            ),
+            &format!("/plans/{p}/payees/{}", mc["transfer_payee_id"]),
         ),
         404,
     );
@@ -277,7 +274,7 @@ fn payees() {
         ),
         201,
     );
-    let tp = checking["transfer_payee_id"].as_str().unwrap().to_string();
+    let tp = checking["transfer_payee_id"].clone();
 
     let shop = expect(post(&s, &payees, r#"{"name": "Corner Shop"}"#), 201);
     assert_eq!(
@@ -336,10 +333,7 @@ fn payees() {
     );
 
     err(&delete(&s, &tpath), 400);
-    let sb = expect(get(&s, &payees), 200)[1]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let sb = expect(get(&s, &payees), 200)[1]["id"].clone();
     err(&delete(&s, &format!("{payees}/{sb}")), 409);
     assert_eq!(delete(&s, &spath).status, 204);
     err(&delete(&s, &spath), 404);
@@ -351,7 +345,7 @@ fn categories_and_groups() {
     let p = new_plan(&s);
     let other = new_plan(&s);
     let cats = expect(get(&s, &format!("/plans/{p}/categories")), 200);
-    let ccp = cats[0]["id"].as_str().unwrap().to_string();
+    let ccp = cats[0]["id"].clone();
     assert_eq!(
         cats,
         json!([{"id": ccp, "name": "Credit Card Payments", "hidden": false, "internal": true, "categories": []}])
@@ -395,7 +389,7 @@ fn categories_and_groups() {
         post(
             &s,
             &categories,
-            &format!(r#"{{"group_id": "{bid}", "name": "Rent"}}"#),
+            &format!(r#"{{"group_id": {bid}, "name": "Rent"}}"#),
         ),
         201,
     );
@@ -409,17 +403,17 @@ fn categories_and_groups() {
         post(
             &s,
             &categories,
-            &format!(r#"{{"group_id": "{bid}", "name": "Water", "note": "n"}}"#),
+            &format!(r#"{{"group_id": {bid}, "name": "Water", "note": "n"}}"#),
         ),
         201,
     ));
     for bad in [
-        format!(r#"{{"group_id": "{ccp}", "name": "X"}}"#),
-        format!(r#"{{"group_id": "{foreign}", "name": "X"}}"#),
+        format!(r#"{{"group_id": {ccp}, "name": "X"}}"#),
+        format!(r#"{{"group_id": {foreign}, "name": "X"}}"#),
         r#"{"group_id": "nope", "name": "X"}"#.to_string(),
         r#"{"group_id": null, "name": "X"}"#.to_string(),
-        format!(r#"{{"group_id": "{bid}"}}"#),
-        format!(r#"{{"group_id": "{bid}", "name": "X", "note": 1}}"#),
+        format!(r#"{{"group_id": {bid}}}"#),
+        format!(r#"{{"group_id": {bid}, "name": "X", "note": 1}}"#),
     ] {
         err(&post(&s, &categories, &bad), 400);
     }
@@ -449,7 +443,7 @@ fn categories_and_groups() {
         patch(
             &s,
             &rpath,
-            &format!(r#"{{"group_id": "{housing}", "note": "due on the 1st"}}"#),
+            &format!(r#"{{"group_id": {housing}, "note": "due on the 1st"}}"#),
         ),
         200,
     );
@@ -459,36 +453,33 @@ fn categories_and_groups() {
                "target": null})
     );
     err(
-        &patch(&s, &rpath, &format!(r#"{{"group_id": "{ccp}"}}"#)),
+        &patch(&s, &rpath, &format!(r#"{{"group_id": {ccp}}}"#)),
         400,
     );
     err(
-        &patch(&s, &rpath, &format!(r#"{{"group_id": "{foreign}"}}"#)),
+        &patch(&s, &rpath, &format!(r#"{{"group_id": {foreign}}}"#)),
         400,
     );
     err(&patch(&s, &rpath, r#"{"hidden": null}"#), 400);
     let wpath = format!("{categories}/{water}");
     expect(
-        patch(&s, &wpath, &format!(r#"{{"group_id": "{housing}"}}"#)),
+        patch(&s, &wpath, &format!(r#"{{"group_id": {housing}}}"#)),
         200,
     );
     expect(
         patch(
             &s,
             &rpath,
-            &format!(r#"{{"group_id": "{housing}", "name": "Rent!"}}"#),
+            &format!(r#"{{"group_id": {housing}, "name": "Rent!"}}"#),
         ),
         200,
     );
     let list = expect(get(&s, &categories), 200);
     assert_eq!(names(&list), ["Credit Card Payments", "Bills", "Housing"]);
     assert_eq!(names(&list[2]["categories"]), ["Rent!", "Water"]);
+    expect(patch(&s, &rpath, &format!(r#"{{"group_id": {bid}}}"#)), 200);
     expect(
-        patch(&s, &rpath, &format!(r#"{{"group_id": "{bid}"}}"#)),
-        200,
-    );
-    expect(
-        patch(&s, &rpath, &format!(r#"{{"group_id": "{housing}"}}"#)),
+        patch(&s, &rpath, &format!(r#"{{"group_id": {housing}}}"#)),
         200,
     );
     let list = expect(get(&s, &categories), 200);
@@ -503,13 +494,10 @@ fn categories_and_groups() {
         ),
         201,
     );
-    let vpath = format!(
-        "{categories}/{}",
-        visa["payment_category_id"].as_str().unwrap()
-    );
+    let vpath = format!("{categories}/{}", visa["payment_category_id"]);
     err(&patch(&s, &vpath, r#"{"name": "Visa"}"#), 400);
     err(
-        &patch(&s, &vpath, &format!(r#"{{"group_id": "{ccp}"}}"#)),
+        &patch(&s, &vpath, &format!(r#"{{"group_id": {ccp}}}"#)),
         400,
     );
     let pay = expect(
@@ -521,11 +509,9 @@ fn categories_and_groups() {
         (json!(true), json!("pay it"))
     );
 
-    err(&get(&s, &format!("{categories}/ready_to_assign")), 404);
-    err(
-        &patch(&s, &format!("{categories}/ready_to_assign"), "{}"),
-        404,
-    );
+    // Ready to Assign (1) isn't a category object (SPEC 7.7).
+    err(&get(&s, &format!("{categories}/1")), 404);
+    err(&patch(&s, &format!("{categories}/1"), "{}"), 404);
     err(&req(&s, "PUT", &rpath, Some(b"{}")), 405);
     err(&get(&s, &groups), 405);
     let head = req(&s, "HEAD", &groups, None);

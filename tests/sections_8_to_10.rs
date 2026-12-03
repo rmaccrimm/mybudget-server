@@ -9,15 +9,15 @@ use serde_json::{Value, json};
 struct Fixture {
     s: Server,
     p: String,
-    checking: String,
-    checking_payee: String,
-    savings: String,
-    savings_payee: String,
-    asset: String,
-    asset_payee: String,
-    groceries: String,
-    household: String,
-    visa_payment: String,
+    checking: Value,
+    checking_payee: Value,
+    savings: Value,
+    savings_payee: Value,
+    asset: Value,
+    asset_payee: Value,
+    groceries: Value,
+    household: Value,
+    visa_payment: Value,
 }
 
 fn account(s: &Server, p: &str, body: &str) -> Value {
@@ -48,7 +48,7 @@ fn setup() -> Fixture {
             post(
                 &s,
                 &format!("/plans/{p}/categories"),
-                &format!(r#"{{"group_id": "{g}", "name": "{name}"}}"#),
+                &format!(r#"{{"group_id": {g}, "name": "{name}"}}"#),
             ),
             201,
         ))
@@ -57,12 +57,12 @@ fn setup() -> Fixture {
     let household = cat("Household");
     Fixture {
         checking: id(&c),
-        checking_payee: c["transfer_payee_id"].as_str().unwrap().into(),
+        checking_payee: c["transfer_payee_id"].clone(),
         savings: id(&sv),
-        savings_payee: sv["transfer_payee_id"].as_str().unwrap().into(),
+        savings_payee: sv["transfer_payee_id"].clone(),
         asset: id(&a),
-        asset_payee: a["transfer_payee_id"].as_str().unwrap().into(),
-        visa_payment: v["payment_category_id"].as_str().unwrap().into(),
+        asset_payee: a["transfer_payee_id"].clone(),
+        visa_payment: v["payment_category_id"].clone(),
         groceries,
         household,
         s,
@@ -74,19 +74,19 @@ impl Fixture {
     fn txns(&self) -> String {
         format!("/plans/{}/transactions", self.p)
     }
-    fn txn(&self, id: &str) -> String {
+    fn txn(&self, id: impl std::fmt::Display) -> String {
         format!("/plans/{}/transactions/{id}", self.p)
     }
     fn create(&self, body: &str) -> Value {
         expect(post(&self.s, &self.txns(), body), 201)
     }
-    fn get(&self, id: &str) -> Value {
+    fn get(&self, id: impl std::fmt::Display) -> Value {
         expect(get(&self.s, &self.txn(id)), 200)
     }
-    fn patch(&self, id: &str, body: &str) -> Resp {
+    fn patch(&self, id: impl std::fmt::Display, body: &str) -> Resp {
         patch(&self.s, &self.txn(id), body)
     }
-    fn account(&self, id: &str) -> Value {
+    fn account(&self, id: impl std::fmt::Display) -> Value {
         expect(
             get(&self.s, &format!("/plans/{}/accounts/{id}", self.p)),
             200,
@@ -99,10 +99,10 @@ fn create_list_and_patch() {
     let f = setup();
     let (c, g) = (&f.checking, &f.groceries);
     let shop = f.create(&format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": -120000, "payee_name": "Corner Shop", "category_id": "{g}", "memo": "weekly shop"}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-04", "amount": -120000, "payee_name": "Corner Shop", "category_id": {g}, "memo": "weekly shop"}}"#
     ));
     let sid = id(&shop);
-    let payee = shop["payee_id"].as_str().unwrap().to_string();
+    let payee = shop["payee_id"].clone();
     assert_eq!(
         shop,
         json!({"id": sid, "account_id": c, "date": "2026-10-04", "amount": -120000,
@@ -111,36 +111,24 @@ fn create_list_and_patch() {
                "transfer_account_id": null, "transfer_transaction_id": null, "subtransactions": [], "import": null})
     );
     let pay = f.create(&format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-15", "amount": 1800000, "payee_name": "Employer", "category_id": "ready_to_assign"}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-15", "amount": 1800000, "payee_name": "Employer", "category_id": 1}}"#
     ));
     // The same payee name is found, not created again.
     let again = f.create(&format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": -1000, "payee_name": "Corner Shop", "category_id": "{g}"}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-04", "amount": -1000, "payee_name": "Corner Shop", "category_id": {g}}}"#
     ));
-    assert_eq!(again["payee_id"], payee.as_str());
+    assert_eq!(again["payee_id"], payee);
 
     let all = expect(get(&f.s, &f.txns()), 200);
-    let ids: Vec<&str> = all
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["id"].as_str().unwrap())
-        .collect();
+    let ids: Vec<Value> = all.as_array().unwrap().iter().map(id).collect();
     assert_eq!(ids.len(), 4);
     // The starting balance transaction comes first (SPEC 5.3).
     assert_eq!(all[0]["amount"], 2500000);
-    assert_eq!(all[0]["category_id"], "ready_to_assign");
+    assert_eq!(all[0]["category_id"], 1);
     assert_eq!(all[0]["memo"], Value::Null);
     assert_eq!(all[0]["approved"], true);
     assert_eq!(all[0]["cleared"], "cleared");
-    assert_eq!(
-        &ids[1..],
-        &[
-            sid.as_str(),
-            again["id"].as_str().unwrap(),
-            pay["id"].as_str().unwrap()
-        ]
-    );
+    assert_eq!(&ids[1..], &[sid.clone(), id(&again), id(&pay)]);
 
     let filtered = expect(
         get(
@@ -170,7 +158,7 @@ fn create_list_and_patch() {
     );
     assert_eq!(patched["cleared"], "cleared");
     assert_eq!(patched["flag_color"], "green");
-    assert_eq!(patched["category_id"], g.as_str());
+    assert_eq!(patched["category_id"], *g);
     assert_eq!(expect(f.patch(&sid, "{}"), 200), patched);
 
     // Balances (SPEC 5.4).
@@ -204,31 +192,35 @@ fn validation() {
     let (c, a, g) = (&f.checking, &f.asset, &f.groceries);
     let bad = |body: String| err(&post(&f.s, &f.txns(), &body), 400);
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": -1, "category_id": "{}"}}"#,
+        r#"{{"account_id": {c}, "date": "2026-10-04", "amount": -1, "category_id": {}}}"#,
         f.visa_payment
     ));
     bad(format!(
-        r#"{{"account_id": "{a}", "date": "2026-10-04", "amount": -1, "category_id": "{g}"}}"#
+        r#"{{"account_id": {a}, "date": "2026-10-04", "amount": -1, "category_id": {g}}}"#
     ));
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": 1.0, "category_id": "{g}"}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-04", "amount": 1.0, "category_id": {g}}}"#
     ));
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": 1, "category_id": "{g}", "flag_color": "pink"}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-04", "amount": 1, "category_id": {g}, "flag_color": "pink"}}"#
     ));
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": 1, "category_id": "{g}", "cleared": null}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-04", "amount": 1, "category_id": {g}, "cleared": null}}"#
     ));
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": 1, "category_id": "{g}", "payee_id": "x", "payee_name": "ok"}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-04", "amount": 1, "category_id": {g}, "payee_id": "x", "payee_name": "ok"}}"#
     ));
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": 1, "category_id": "{g}", "payee_name": "   "}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-04", "amount": 1, "category_id": {g}, "payee_name": "   "}}"#
     ));
-    bad(r#"{"account_id": "nope", "date": "2026-10-04", "amount": 1, "category_id": "ready_to_assign"}"#.into());
+    // Ids written as strings are 400 (SPEC 3.5).
+    bad(format!(
+        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": 1, "category_id": {g}}}"#
+    ));
+    bad(r#"{"account_id": "nope", "date": "2026-10-04", "amount": 1, "category_id": 1}"#.into());
     // A failed request creates no payee (SPEC 3.11).
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-04", "amount": 1, "payee_name": "Ghost", "category_id": "{}"}}"#,
+        r#"{{"account_id": {c}, "date": "2026-10-04", "amount": 1, "payee_name": "Ghost", "category_id": {}}}"#,
         f.visa_payment
     ));
     let payees = expect(get(&f.s, &format!("/plans/{}/payees", f.p)), 200);
@@ -242,7 +234,7 @@ fn validation() {
 
     // Tracking accounts take no category; cash defaults to cleared.
     let t = f.create(&format!(
-        r#"{{"account_id": "{a}", "date": "2026-10-04", "amount": 5}}"#
+        r#"{{"account_id": {a}, "date": "2026-10-04", "amount": 5}}"#
     ));
     assert_eq!(t["category_id"], Value::Null);
     let wallet = id(&account(
@@ -251,15 +243,12 @@ fn validation() {
         r#"{"name": "Wallet", "type": "cash"}"#,
     ));
     let t = f.create(&format!(
-        r#"{{"account_id": "{wallet}", "date": "2026-10-04", "amount": 5, "category_id": "{g}"}}"#
+        r#"{{"account_id": {wallet}, "date": "2026-10-04", "amount": 5, "category_id": {g}}}"#
     ));
     assert_eq!(t["cleared"], "cleared");
-    err(
-        &f.patch(&id(&t), &format!(r#"{{"account_id": "{c}"}}"#)),
-        400,
-    );
+    err(&f.patch(id(&t), &format!(r#"{{"account_id": {c}}}"#)), 400);
     expect(
-        f.patch(&id(&t), &format!(r#"{{"account_id": "{wallet}"}}"#)),
+        f.patch(id(&t), &format!(r#"{{"account_id": {wallet}}}"#)),
         200,
     );
 }
@@ -269,12 +258,12 @@ fn transfers() {
     let f = setup();
     let (c, sv) = (&f.checking, &f.savings);
     let out = f.create(&format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-05", "amount": -500000, "payee_id": "{}"}}"#,
+        r#"{{"account_id": {c}, "date": "2026-10-05", "amount": -500000, "payee_id": {}}}"#,
         f.savings_payee
     ));
     let out_id = id(&out);
-    let in_id = out["transfer_transaction_id"].as_str().unwrap().to_string();
-    assert_eq!(out["transfer_account_id"], sv.as_str());
+    let in_id = out["transfer_transaction_id"].clone();
+    assert_eq!(out["transfer_account_id"], *sv);
     assert_eq!(out["category_id"], Value::Null);
     assert_eq!(
         f.get(&in_id),
@@ -286,11 +275,11 @@ fn transfers() {
     // Self-transfer, category on an on-budget transfer, split transfer.
     let bad = |body: String| err(&post(&f.s, &f.txns(), &body), 400);
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-05", "amount": 1, "payee_id": "{}"}}"#,
+        r#"{{"account_id": {c}, "date": "2026-10-05", "amount": 1, "payee_id": {}}}"#,
         f.checking_payee
     ));
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-05", "amount": 1, "payee_id": "{}", "category_id": "ready_to_assign"}}"#,
+        r#"{{"account_id": {c}, "date": "2026-10-05", "amount": 1, "payee_id": {}, "category_id": 1}}"#,
         f.savings_payee
     ));
 
@@ -314,27 +303,24 @@ fn transfers() {
     assert_eq!(o["transfer_transaction_id"], Value::Null);
     assert_eq!(o["category_id"], Value::Null);
     err(&get(&f.s, &f.txn(&in_id)), 404);
-    let o = expect(
-        f.patch(&out_id, r#"{"category_id": "ready_to_assign"}"#),
-        200,
-    );
-    assert_eq!(o["category_id"], "ready_to_assign");
+    let o = expect(f.patch(&out_id, r#"{"category_id": 1}"#), 200);
+    assert_eq!(o["category_id"], 1);
 
     // Ordinary to transfer into a tracking account: on-budget half keeps its category.
     let o = expect(
-        f.patch(&out_id, &format!(r#"{{"payee_id": "{}"}}"#, f.asset_payee)),
+        f.patch(&out_id, &format!(r#"{{"payee_id": {}}}"#, f.asset_payee)),
         200,
     );
-    assert_eq!(o["category_id"], "ready_to_assign");
-    let half = o["transfer_transaction_id"].as_str().unwrap().to_string();
+    assert_eq!(o["category_id"], 1);
+    let half = o["transfer_transaction_id"].clone();
     let h = f.get(&half);
-    assert_eq!(h["account_id"], f.asset.as_str());
+    assert_eq!(h["account_id"], f.asset);
     assert_eq!(h["category_id"], Value::Null);
     // The tracking half's category_id sets the on-budget half's.
     let g = &f.groceries;
-    let h = expect(f.patch(&half, &format!(r#"{{"category_id": "{g}"}}"#)), 200);
+    let h = expect(f.patch(&half, &format!(r#"{{"category_id": {g}}}"#)), 200);
     assert_eq!(h["category_id"], Value::Null);
-    assert_eq!(f.get(&out_id)["category_id"], g.as_str());
+    assert_eq!(f.get(&out_id)["category_id"], *g);
 
     // Deleting either half deletes both.
     assert_eq!(delete(&f.s, &f.txn(&half)).status, 204);
@@ -346,9 +332,9 @@ fn splits() {
     let f = setup();
     let (c, g, h) = (&f.checking, &f.groceries, &f.household);
     let split = f.create(&format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-06", "amount": -90000, "payee_name": "Megastore",
-            "subtransactions": [{{"amount": -60000, "category_id": "{g}"}},
-                                {{"amount": -30000, "category_id": "{h}", "memo": "light bulbs"}}]}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-06", "amount": -90000, "payee_name": "Megastore",
+            "subtransactions": [{{"amount": -60000, "category_id": {g}}},
+                                {{"amount": -30000, "category_id": {h}, "memo": "light bulbs"}}]}}"#
     ));
     assert_eq!(split["category_id"], Value::Null);
     assert_eq!(
@@ -362,13 +348,13 @@ fn splits() {
 
     let bad = |body: String| err(&post(&f.s, &f.txns(), &body), 400);
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-06", "amount": -1, "subtransactions": [{{"amount": -2, "category_id": "{g}"}}]}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-06", "amount": -1, "subtransactions": [{{"amount": -2, "category_id": {g}}}]}}"#
     ));
     bad(format!(
-        r#"{{"account_id": "{c}", "date": "2026-10-06", "amount": -1, "category_id": "{g}", "subtransactions": [{{"amount": -1, "category_id": "{g}"}}]}}"#
+        r#"{{"account_id": {c}, "date": "2026-10-06", "amount": -1, "category_id": {g}, "subtransactions": [{{"amount": -1, "category_id": {g}}}]}}"#
     ));
     bad(format!(
-        r#"{{"account_id": "{}", "date": "2026-10-06", "amount": -1, "subtransactions": [{{"amount": -1, "category_id": "{g}"}}]}}"#,
+        r#"{{"account_id": {}, "date": "2026-10-06", "amount": -1, "subtransactions": [{{"amount": -1, "category_id": {g}}}]}}"#,
         f.asset
     ));
 
@@ -379,18 +365,53 @@ fn splits() {
     let t = expect(
         f.patch(
             &sid,
-            &format!(r#"{{"subtransactions": [], "category_id": "{g}"}}"#),
+            &format!(r#"{{"subtransactions": [], "category_id": {g}}}"#),
         ),
         200,
     );
     assert_eq!(t["subtransactions"], json!([]));
-    assert_eq!(t["category_id"], g.as_str());
+    assert_eq!(t["category_id"], *g);
     let t = expect(
         f.patch(
             &sid,
-            &format!(r#"{{"subtransactions": [{{"amount": -90000, "category_id": "{h}"}}]}}"#),
+            &format!(r#"{{"subtransactions": [{{"amount": -90000, "category_id": {h}}}]}}"#),
         ),
         200,
     );
     assert_eq!(t["category_id"], Value::Null);
+}
+
+/// SPEC 3.5: a body's id is a JSON integer, and any other JSON form of one is
+/// a 400; a path's id is plain decimal digits, and anything else is a 404.
+#[test]
+fn ids_are_integers_in_bodies_and_digits_in_paths() {
+    let f = setup();
+    let (c, g) = (&f.checking, &f.groceries);
+    for category_id in [
+        format!("\"{g}\""),
+        format!("{g}.0"),
+        format!("{g}e0"),
+        format!("-{g}"),
+        "-0".to_string(),
+        "0".to_string(),
+        "true".to_string(),
+    ] {
+        let body = format!(
+            r#"{{"account_id": {c}, "date": "2026-10-04", "amount": 1, "category_id": {category_id}}}"#
+        );
+        err(&post(&f.s, &f.txns(), &body), 400);
+    }
+    for path in [
+        format!("{g}.0"),
+        format!("{g}e0"),
+        format!("-{g}"),
+        format!("0{g}"),
+        "ready_to_assign".to_string(),
+    ] {
+        err(
+            &get(&f.s, &format!("/plans/{}/categories/{path}", f.p)),
+            404,
+        );
+    }
+    expect(get(&f.s, &format!("/plans/{}/categories/{g}", f.p)), 200);
 }

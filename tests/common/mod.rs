@@ -119,12 +119,19 @@ pub fn expect(r: Resp, status: u16) -> Value {
     r.json()
 }
 
-pub fn id(v: &Value) -> String {
+/// The id of the object `v` describes (SPEC 3.5): a JSON integer. It prints
+/// as its digits, so it can go into a path with `{}`, and into a body as is.
+pub fn id(v: &Value) -> Value {
+    v["id"].clone()
+}
+
+/// A plan's id, the UUID string (SPEC 3.5), of the plan `v` describes.
+pub fn plan_id(v: &Value) -> String {
     v["id"].as_str().unwrap().to_string()
 }
 
 pub fn new_plan(s: &Server) -> String {
-    id(&expect(post(s, "/plans", r#"{"name": "Household"}"#), 201))
+    plan_id(&expect(post(s, "/plans", r#"{"name": "Household"}"#), 201))
 }
 
 /// A month's `uncategorized` entry (SPEC 16.3) when nothing is uncategorized.

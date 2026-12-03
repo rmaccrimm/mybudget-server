@@ -41,12 +41,12 @@ fn pairs(items: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
 /// ids in the order of the names given.
 struct Fixture {
     plan: String,
-    bills: String,
-    housing: String,
-    rent: String,
-    power: String,
-    water: String,
-    mortgage: String,
+    bills: Value,
+    housing: Value,
+    rent: Value,
+    power: Value,
+    water: Value,
+    mortgage: Value,
 }
 
 fn fixture(s: &Server) -> Fixture {
@@ -54,8 +54,8 @@ fn fixture(s: &Server) -> Fixture {
     let groups = format!("/plans/{plan}/category_groups");
     let bills = id(&expect(post(s, &groups, r#"{"name": "Bills"}"#), 201));
     let housing = id(&expect(post(s, &groups, r#"{"name": "Housing"}"#), 201));
-    let cat = |group: &str, name: &str| {
-        let body = format!(r#"{{"group_id": "{group}", "name": "{name}"}}"#);
+    let cat = |group: &Value, name: &str| {
+        let body = json!({"group_id": group, "name": name}).to_string();
         id(&expect(
             post(s, &format!("/plans/{plan}/categories"), &body),
             201,
@@ -76,7 +76,7 @@ fn fixture(s: &Server) -> Fixture {
     }
 }
 
-fn move_category(s: &Server, f: &Fixture, category: &str, body: &str) -> Value {
+fn move_category(s: &Server, f: &Fixture, category: &Value, body: &str) -> Value {
     expect(
         patch(s, &format!("/plans/{}/categories/{category}", f.plan), body),
         200,
@@ -98,7 +98,7 @@ fn categories_move_within_and_between_groups() {
 
     // Water to the front of Bills (SPEC 7.9).
     let water = move_category(&s, &f, &f.water, r#"{"position": 0}"#);
-    assert_eq!(water["group_id"], json!(f.bills));
+    assert_eq!(water["group_id"], f.bills);
     assert!(water.get("position").is_none());
 
     // Rent to the front of Housing, which leaves Bills with Power after
@@ -107,7 +107,7 @@ fn categories_move_within_and_between_groups() {
         &s,
         &f,
         &f.rent,
-        &format!(r#"{{"group_id": "{}", "position": 0}}"#, f.housing),
+        &format!(r#"{{"group_id": {}, "position": 0}}"#, f.housing),
     );
     assert_eq!(
         layout(&s, &f.plan),
@@ -123,7 +123,7 @@ fn categories_move_within_and_between_groups() {
         &s,
         &f,
         &f.water,
-        &format!(r#"{{"group_id": "{}"}}"#, f.housing),
+        &format!(r#"{{"group_id": {}}}"#, f.housing),
     );
     assert_eq!(
         layout(&s, &f.plan),
@@ -170,7 +170,7 @@ fn a_place_past_the_others_is_refused_and_changes_nothing() {
             &s,
             &format!("/plans/{}/categories/{}", f.plan, f.rent),
             &format!(
-                r#"{{"name": "Rent 2", "group_id": "{}", "position": 2}}"#,
+                r#"{{"name": "Rent 2", "group_id": {}, "position": 2}}"#,
                 f.housing
             ),
         ),
@@ -245,9 +245,9 @@ fn groups_move_among_the_plans_own_groups() {
 }
 
 /// The id of the first group, the internal one.
-fn layout_ids_first(s: &Server, plan: &str) -> String {
+fn layout_ids_first(s: &Server, plan: &str) -> Value {
     let groups = expect(get(s, &format!("/plans/{plan}/categories")), 200);
-    groups[0]["id"].as_str().unwrap().to_string()
+    groups[0]["id"].clone()
 }
 
 #[test]
@@ -264,7 +264,7 @@ fn a_new_group_goes_last_and_a_new_category_joins_its_group_end() {
         post(
             &s,
             &format!("/plans/{}/categories", f.plan),
-            &format!(r#"{{"group_id": "{}", "name": "Pets"}}"#, f.bills),
+            &format!(r#"{{"group_id": {}, "name": "Pets"}}"#, f.bills),
         ),
         201,
     );
@@ -289,20 +289,20 @@ fn a_month_lists_its_categories_group_by_group() {
         post(
             &s,
             &format!("/plans/{}/categories", f.plan),
-            &format!(r#"{{"group_id": "{}", "name": "Tickets"}}"#, f.bills),
+            &format!(r#"{{"group_id": {}, "name": "Tickets"}}"#, f.bills),
         ),
         201,
     ));
     let month = expect(get(&s, &format!("/plans/{}/months/2026-10", f.plan)), 200);
-    let listed: Vec<&str> = month["categories"]
+    let listed: Vec<Value> = month["categories"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|c| c["category_id"].as_str().unwrap())
+        .map(|c| c["category_id"].clone())
         .collect();
     assert_eq!(
         listed,
-        [&f.rent, &f.power, &f.water, &tickets, &f.mortgage].map(String::as_str)
+        [&f.rent, &f.power, &f.water, &tickets, &f.mortgage].map(Value::clone)
     );
 }
 
@@ -320,7 +320,7 @@ fn orders_survive_a_restart() {
             &s,
             &f,
             &f.rent,
-            &format!(r#"{{"group_id": "{}", "position": 0}}"#, f.housing),
+            &format!(r#"{{"group_id": {}, "position": 0}}"#, f.housing),
         );
         let groups = format!("/plans/{}/category_groups", f.plan);
         let fun = id(&expect(post(&s, &groups, r#"{"name": "Fun"}"#), 201));

@@ -21,9 +21,9 @@ fn start_today(dir: &Path, today: &str) -> Server {
 /// Everyday, with October's and November's assignments and spending.
 struct Plan {
     p: String,
-    groceries: String,
-    rent: String,
-    dining: String,
+    groceries: Value,
+    rent: Value,
+    dining: Value,
 }
 
 impl Plan {
@@ -71,7 +71,7 @@ impl Plan {
         format!("/plans/{}/{rest}", self.p)
     }
 
-    fn assign(&self, s: &Server, month: &str, category: &str, amount: i64) -> Value {
+    fn assign(&self, s: &Server, month: &str, category: &Value, amount: i64) -> Value {
         let body = json!({"assigned": amount}).to_string();
         expect(
             patch(
@@ -83,7 +83,7 @@ impl Plan {
         )
     }
 
-    fn assignments(&self, s: &Server, month: &str, category: &str) -> Value {
+    fn assignments(&self, s: &Server, month: &str, category: &Value) -> Value {
         expect(
             get(
                 s,
@@ -93,12 +93,12 @@ impl Plan {
         )
     }
 
-    fn set_target(&self, s: &Server, category: &str, target: &Value) -> Resp {
+    fn set_target(&self, s: &Server, category: &Value, target: &Value) -> Resp {
         let body = json!({ "target": target }).to_string();
         patch(s, &self.path(&format!("categories/{category}")), &body)
     }
 
-    fn entry(&self, s: &Server, month: &str, category: &str) -> Value {
+    fn entry(&self, s: &Server, month: &str, category: &Value) -> Value {
         expect(
             get(
                 s,
@@ -191,10 +191,7 @@ fn example_18_2_assignments_keep_their_dates() {
     );
     assert_eq!(plan.assignments(&s, "2026-12", &plan.groceries), json!([]));
     err(
-        &get(
-            &s,
-            &plan.path("months/2026-10/categories/ready_to_assign/assignments"),
-        ),
+        &get(&s, &plan.path("months/2026-10/categories/1/assignments")),
         404,
     );
     err(
@@ -352,9 +349,9 @@ fn targets_change_over_time() {
         ),
         201,
     );
-    let pay = visa["payment_category_id"].as_str().unwrap();
-    err(&plan.set_target(&s, pay, &Value::Null), 400);
-    err(&plan.set_target(&s, pay, &target(1, "2027-01")), 400);
+    let pay = visa["payment_category_id"].clone();
+    err(&plan.set_target(&s, &pay, &Value::Null), 400);
+    err(&plan.set_target(&s, &pay, &target(1, "2027-01")), 400);
 }
 
 #[test]

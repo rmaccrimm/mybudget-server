@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 struct Fx {
     s: Server,
     p: String,
-    checking: String,
+    checking: Value,
 }
 
 impl Fx {
@@ -80,7 +80,7 @@ fn import_matches_creates_and_skips_duplicates() {
     let statements = json!([{"account_id": f.checking}]);
     let result = expect(f.import(FILE.as_bytes(), &statements), 200);
     let entry = &result["statements"][0];
-    assert_eq!(entry["account_id"], f.checking.as_str());
+    assert_eq!(entry["account_id"], f.checking);
     assert_eq!(entry["duplicates"], json!([]));
     assert_eq!(entry["before_start"], json!([]));
     let matched = &entry["matched"][0];
@@ -94,7 +94,7 @@ fn import_matches_creates_and_skips_duplicates() {
     );
     let imported = entry["imported"].as_array().unwrap();
     assert_eq!(imported.len(), 2);
-    assert_eq!(imported[0]["category_id"], "ready_to_assign");
+    assert_eq!(imported[0]["category_id"], 1);
     assert_eq!(imported[0]["approved"], false);
     assert_eq!(imported[1]["category_id"], Value::Null);
     assert_eq!(imported[1]["import"]["payee_name"], "CITY POWER & LIGHT");
@@ -126,10 +126,10 @@ fn import_matches_creates_and_skips_duplicates() {
                "transaction_id": shop["id"]})
     );
     let preview = expect(f.preview(FILE.as_bytes()), 200);
-    assert_eq!(preview["statements"][0]["account_id"], f.checking.as_str());
+    assert_eq!(preview["statements"][0]["account_id"], f.checking);
 
     // SPEC 17.14.
-    let shop_id = shop["id"].as_str().unwrap();
+    let shop_id = id(&shop);
     let unmatched = expect(
         f.post(&format!("transactions/{shop_id}/unmatch"), &json!({})),
         200,
@@ -156,7 +156,7 @@ fn a_changed_fitid_is_a_duplicate_of_a_nearby_import() {
     let duplicates = again["statements"][0]["duplicates"].as_array().unwrap();
     assert_eq!(duplicates.len(), 3);
     assert_eq!(duplicates[1]["id"], "OTHER");
-    assert!(duplicates[1]["transaction_id"].is_string());
+    assert!(duplicates[1]["transaction_id"].is_number());
 
     let statements = json!([{"account_id": f.checking, "not_duplicates": ["OTHER"]}]);
     let forced = expect(f.import(changed.as_bytes(), &statements), 200);
@@ -214,10 +214,7 @@ fn deleting_a_transaction_forgets_its_import_id() {
     let shop = f.shop();
     let statements = json!([{"account_id": f.checking}]);
     let first = expect(f.import(FILE.as_bytes(), &statements), 200);
-    let city_power = first["statements"][0]["imported"][1]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let city_power = first["statements"][0]["imported"][1]["id"].clone();
     let deleted = delete(&f.s, &f.path(&format!("transactions/{city_power}")));
     assert_eq!(deleted.status, 204);
 
@@ -366,7 +363,7 @@ fn imports_persist_and_migrate() {
 
 /// A Checking account in plan `p` with no other transactions, whose starting
 /// balance is dated `start`.
-fn checking_from(s: &Server, p: &str, start: &str) -> String {
+fn checking_from(s: &Server, p: &str, start: &str) -> Value {
     let body = json!({"name": "Checking", "type": "checking",
                       "starting_balance": 2_500_000, "starting_date": start});
     id(&expect(
