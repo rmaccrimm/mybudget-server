@@ -12,7 +12,7 @@
 mod names;
 mod records;
 
-use rusqlite::{Connection, OpenFlags, Transaction, params};
+use rusqlite::{Connection, MAIN_DB, OpenFlags, Transaction, params};
 use rusqlite_migration::{HookError, HookResult, M, Migrations};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -205,6 +205,20 @@ fn upgrade(path: &Path) -> Result<(), Failure> {
     Ok(migrations().to_latest(&mut connect(path)?)?)
 }
 
+/// The bytes of a new plan file: an empty database upgraded to the latest
+/// schema version (SPEC 15.8). They're made once, when the data directory is
+/// opened, so a new file is a copy of them rather than a run of the migrations,
+/// and its layout is whatever the migrations make.
+fn new_plan_file() -> Vec<u8> {
+    let mut conn = Connection::open_in_memory().expect("an in-memory database opens");
+    migrations()
+        .to_latest(&mut conn)
+        .expect("the shipped migrations upgrade an empty database");
+    conn.serialize(MAIN_DB)
+        .expect("a database can be serialised")
+        .to_vec()
+}
+
 /// Readies a file the server has read and will serve: upgrades it
 /// (SPEC 15.8), then leaves it a complete database on its own, with no
 /// journal files beside it (SPEC 15.6).
@@ -312,6 +326,8 @@ pub struct PlanFiles {
     paths: HashMap<String, PathBuf>,
     /// Sorted by name (SPEC 15.12).
     skipped: Vec<SkippedFile>,
+    /// What a new plan file holds, from [`new_plan_file`].
+    template: Vec<u8>,
 }
 
 impl PlanFiles {
@@ -377,6 +393,7 @@ impl PlanFiles {
                 dir: dir.to_owned(),
                 paths,
                 skipped,
+                template: new_plan_file(),
             },
             plans,
         ))
@@ -405,14 +422,15 @@ impl PlanFiles {
     /// so a server killed while making it leaves no half-made plan file to
     /// be skipped, holding the name, at the next start (SPEC 15.5). Giving it
     /// its name fails rather than overwrite a file that has appeared since.
+    /// It starts as a copy of [`new_plan_file`], so no migration runs for it.
     pub fn create(&mut self, plan: &Plan) -> Result<(), Failure> {
         let path = self.free_path(&plan.info, None)?;
-        let new = temporary()
+        let mut new = temporary()
             // As `File::create` would make it.
             .permissions(fs::Permissions::from_mode(0o666))
-            .tempfile_in(&self.dir)?
-            .into_temp_path();
-        upgrade(&new)?;
+            .tempfile_in(&self.dir)?;
+        new.write_all(&self.template)?;
+        let new = new.into_temp_path();
         write_file(&new, None, plan)?;
         new.persist_noclobber(&path).map_err(|e| e.error)?;
         self.paths.insert(plan.info.id.clone(), path);
@@ -544,5 +562,35 @@ mod tests {
         .unwrap();
         assert!(migrations().to_latest(&mut conn).is_err());
         assert_eq!(schema_version(&conn).unwrap(), 4);
+    }
+
+    /// Every object in a database's `sqlite_master`, with its SQL.
+    fn schema(conn: &Connection) -> Vec<(String, String, String, Option<String>)> {
+        conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// A new plan file has the schema that migrating an empty file to the
+    /// latest version gives, and the same schema version, so the copy made for
+    /// each new file can't drift from the migrations (SPEC 15.8).
+    #[test]
+    fn a_new_plan_file_has_the_schema_of_a_migrated_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut files, _) = PlanFiles::open(dir.path()).unwrap();
+        let plan = Plan::new("Household".into(), "USD".into(), 1);
+        files.create(&plan).unwrap();
+        let created = connect(&files.paths[&plan.info.id]).unwrap();
+
+        let empty = dir.path().join("empty.sqlite");
+        let mut migrated = Connection::open(&empty).unwrap();
+        migrations().to_latest(&mut migrated).unwrap();
+
+        assert_eq!(schema(&created), schema(&migrated));
+        assert_eq!(schema_version(&created).unwrap(), LATEST);
+        assert_eq!(schema_version(&migrated).unwrap(), LATEST);
     }
 }
