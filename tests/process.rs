@@ -119,6 +119,62 @@ fn exits_while_still_loading_its_data() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
 }
 
+/// Closes a pipe that is the server's stdin at several moments while its plan
+/// files load. Each time it exits with status 0 within a second, without
+/// printing 1.3's line.
+#[test]
+fn stdin_closing_while_plan_files_load_exits_without_listening() {
+    let _serial = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    new_plan(&start_on(dir.path()));
+    let plan = dir.path().join("Household.sqlite");
+    for i in 0..300 {
+        std::fs::copy(&plan, dir.path().join(format!("copy {i}.sqlite"))).unwrap();
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let spinners: Vec<_> = (0..std::thread::available_parallelism().map_or(4, usize::from))
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+    for delay in [0, 5, 20, 60, 150, 300] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mybudget-server"))
+            .env("MYBUDGET_ADDR", "127.0.0.1:0")
+            .env("MYBUDGET_DATA", dir.path())
+            .env("MYBUDGET_EXIT_ON_STDIN_EOF", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        sleep(Duration::from_millis(delay));
+        drop(child.stdin.take());
+        let mut s = Server {
+            child,
+            addr: String::new(),
+        };
+        let status = exit_within(&mut s, Duration::from_secs(1));
+        let mut stdout = String::new();
+        if let Some(mut out) = s.child.stdout.take() {
+            std::io::Read::read_to_string(&mut out, &mut stdout).unwrap();
+        }
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "delay {delay} ms: {status:?}"
+        );
+        assert_eq!(stdout, "", "delay {delay} ms");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for spinner in spinners {
+        spinner.join().unwrap();
+    }
+}
+
 /// Runs the server with the flag set and `stdin` already at end of file, and
 /// checks that it exits with status 0 without printing 1.3's line.
 fn exits_without_listening(stdin: impl Into<Stdio>) {
